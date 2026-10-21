@@ -1,0 +1,334 @@
+import { useEffect, useRef, useState } from "react";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { AlertTriangle, Loader2, Play, ShieldCheck, Square } from "lucide-react";
+
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Button } from "@/components/ui/button";
+import { Label } from "@/components/ui/label";
+import { Badge } from "@/components/ui/badge";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import { Checkbox } from "@/components/ui/checkbox";
+import { useToast } from "@/context/ToastContext";
+import { ScanLogTail } from "@/components/patterns/ScanLogTail";
+import * as api from "@/lib/api/client";
+import type {
+  CredentialEntry,
+  EffectiveScope,
+  ScanProfile,
+  ScanProgressEvent,
+} from "@/lib/api/types";
+import { toApiError } from "@/lib/api/types";
+
+interface RunningScan {
+  scanId: string;
+  correlationId: string;
+  events: ScanProgressEvent[];
+  done: boolean;
+}
+
+export function StartScanDialog({
+  open,
+  onOpenChange,
+  profileId,
+  projectId,
+  projectName,
+  initialStages,
+  onStarted,
+  title = "Start assessment",
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  profileId: string;
+  projectId: string;
+  projectName?: string;
+  initialStages?: string[];
+  onStarted?: (scanId: string) => void;
+  title?: string;
+}) {
+  const toast = useToast();
+  const [profiles, setProfiles] = useState<ScanProfile[]>([]);
+  const [profileKey, setProfileKey] = useState<string>("standard_domain");
+  const [scope, setScope] = useState<EffectiveScope | null>(null);
+  const [credentials, setCredentials] = useState<CredentialEntry[]>([]);
+  const [credentialId, setCredentialId] = useState<string>("__none__");
+  const [confirmed, setConfirmed] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [running, setRunning] = useState<RunningScan | null>(null);
+  const unlistenRef = useRef<UnlistenFn | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const [profs, eff, creds] = await Promise.all([
+          api.listScanProfiles(profileId, projectId),
+          api.getEffectiveScope(profileId, projectId),
+          api.listCredentials(profileId, projectId).catch(() => [] as CredentialEntry[]),
+        ]);
+        if (cancelled) return;
+        setProfiles(profs);
+        setScope(eff);
+        setCredentials(creds);
+        setError(null);
+      } catch (e) {
+        if (!cancelled) setError(toApiError(e).message);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [open, profileId, projectId]);
+
+  useEffect(() => {
+    return () => {
+      unlistenRef.current?.();
+      unlistenRef.current = null;
+    };
+  }, []);
+
+  const selectedProfile = profiles.find((p) => p.name === profileKey || p.id === profileKey);
+  const stagesPreview: string[] =
+    (selectedProfile?.config?.stages as string[] | undefined) ??
+    initialStages ??
+    [];
+
+  const handleStart = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      // Subscribe to progress before launching so no early event is missed.
+      if (unlistenRef.current) {
+        unlistenRef.current();
+        unlistenRef.current = null;
+      }
+      const unlisten = await listen<ScanProgressEvent>("scan-progress", (event) => {
+        const payload = event.payload;
+        setRunning((prev) => {
+          if (!prev || prev.scanId !== payload.scanId) return prev;
+          const done =
+            payload.stageKey === "scan" &&
+            ["completed", "completed_with_errors", "failed", "cancelled"].includes(payload.status);
+          return {
+            ...prev,
+            events: [...prev.events.slice(-59), payload],
+            done: done ? true : prev.done,
+          };
+        });
+      });
+      unlistenRef.current = unlisten;
+
+      const result = await api.startScan({
+        profileId,
+        projectId,
+        scanProfile: profileKey,
+        stages: initialStages ?? null,
+        confirmed,
+        credentialId: credentialId === "__none__" ? null : credentialId,
+      });
+      const scanId = String(result.scanId ?? "");
+      const correlationId = String(result.correlationId ?? "");
+      setRunning({ scanId, correlationId, events: [], done: false });
+      onStarted?.(scanId);
+      toast.success("Scan started", "Progress streams live below; you can close this dialog and keep working.");
+    } catch (e) {
+      setError(toApiError(e).message);
+      unlistenRef.current?.();
+      unlistenRef.current = null;
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCancel = async () => {
+    if (!running) return;
+    try {
+      await api.cancelScan(profileId, running.scanId);
+      toast.success("Cancellation requested", "Queued work stops and child processes are terminated.");
+    } catch (e) {
+      toast.error("Could not cancel scan", toApiError(e).message);
+    }
+  };
+
+  const hasAllow = (scope?.allowCount ?? 0) > 0;
+
+  return (
+    <Dialog
+      open={open}
+      onOpenChange={(o) => {
+        onOpenChange(o);
+        if (!o) {
+          // Keep running scan going; just detach listener in this dialog.
+          unlistenRef.current?.();
+          unlistenRef.current = null;
+        }
+      }}
+    >
+      <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-2xl">
+        <DialogHeader>
+          <DialogTitle>{title}</DialogTitle>
+          <DialogDescription>
+            Review exactly what will be tested
+            {projectName ? <> for <strong>{projectName}</strong></> : null}. The scan
+            pins this scope revision — later rule edits never widen a running scan.
+          </DialogDescription>
+        </DialogHeader>
+
+        {error ? (
+          <p className="rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-sm text-destructive" role="alert">
+            {error}
+          </p>
+        ) : null}
+
+        <div className="space-y-4">
+          <section aria-label="Effective scope" className="rounded-md border p-3">
+            <h3 className="mb-2 flex items-center gap-2 text-sm font-semibold">
+              <ShieldCheck className="h-4 w-4 text-primary" aria-hidden /> Effective scope
+            </h3>
+            {!scope ? (
+              <p className="flex items-center gap-2 text-sm text-muted-foreground">
+                <Loader2 className="h-4 w-4 animate-spin" aria-hidden /> Loading scope…
+              </p>
+            ) : scope.entries.length === 0 ? (
+              <p className="text-sm text-destructive">
+                This project has no scope rules. Active scanning is disabled (fail closed) until you add an allow rule.
+              </p>
+            ) : (
+              <>
+                <ul className="space-y-1.5 text-sm">
+                  {scope.entries.map((e) => (
+                    <li key={e.ruleId} className="flex flex-wrap items-center gap-2">
+                      <Badge variant={e.effect === "allow" ? "success" : "destructive"}>{e.effect}</Badge>
+                      <span className="font-mono text-xs">{e.value}</span>
+                      <span className="text-xs text-muted-foreground">{e.description}</span>
+                    </li>
+                  ))}
+                </ul>
+                <p className="mt-2 text-xs text-muted-foreground">
+                  {scope.allowCount} allow · {scope.denyCount} deny — deny always wins, including on redirects.
+                </p>
+              </>
+            )}
+          </section>
+
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div className="space-y-2">
+              <Label htmlFor="scan-profile">Scan profile</Label>
+              <Select value={profileKey} onValueChange={setProfileKey}>
+                <SelectTrigger id="scan-profile" aria-label="Scan profile">
+                  <SelectValue placeholder="Select profile" />
+                </SelectTrigger>
+                <SelectContent>
+                  {profiles.map((p) => (
+                    <SelectItem key={p.id} value={p.name}>
+                      {String(p.config.label ?? p.name)}
+                      {p.isBuiltin ? " (built-in)" : ""}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+              {stagesPreview.length > 0 ? (
+                <div className="flex flex-wrap gap-1">
+                  {stagesPreview.map((s) => (
+                    <Badge key={s} variant="outline" className="font-mono text-[10px]">
+                      {s}
+                    </Badge>
+                  ))}
+                </div>
+              ) : null}
+            </div>
+
+            <div className="space-y-2">
+              <Label htmlFor="scan-credential">Authenticated testing (optional)</Label>
+              <Select value={credentialId} onValueChange={setCredentialId}>
+                <SelectTrigger id="scan-credential" aria-label="Credential">
+                  <SelectValue placeholder="No credential" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="__none__">No credential (unauthenticated)</SelectItem>
+                  {credentials.map((c) => (
+                    <SelectItem key={c.id} value={c.id}>
+                      {c.label} ({c.kind})
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+              <p className="text-xs text-muted-foreground">
+                Credentials live in your OS keychain and are never stored in the database or logs. State-changing
+                requests are never sent by Theodolite checks.
+              </p>
+            </div>
+          </div>
+
+          <label className="flex items-start gap-2.5 rounded-md border border-severity-medium/40 bg-severity-medium/10 px-3 py-2.5 text-sm">
+            <Checkbox
+              checked={confirmed}
+              onCheckedChange={(v) => setConfirmed(v === true)}
+              aria-label="I confirm I am authorized to assess these targets"
+              className="mt-0.5"
+            />
+            <span>
+              I confirm I am authorized to assess the targets above, within the limits shown. I understand active
+              checks run locally and respect this scope.
+            </span>
+          </label>
+
+          {running ? (
+            <section aria-label="Scan progress" className="rounded-md border p-3">
+              <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                <h3 className="text-sm font-semibold">
+                  {running.done ? "Scan finished" : "Scan running"}
+                  <span className="ml-2 font-mono text-xs font-normal text-muted-foreground">
+                    {running.correlationId.slice(0, 8)}…
+                  </span>
+                </h3>
+                {!running.done ? (
+                  <Button type="button" variant="destructive" size="sm" onClick={() => void handleCancel()}>
+                    <Square className="h-3.5 w-3.5" /> Cancel scan
+                  </Button>
+                ) : (
+                  <Badge variant="secondary">Done</Badge>
+                )}
+              </div>
+              <ScanLogTail profileId={profileId} scanId={running.scanId} maxHeight={260} />
+              <p className="mt-2 flex items-start gap-1.5 text-xs text-muted-foreground">
+                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden />
+                Partial results are preserved if a stage fails — check the Project Overview tab.
+              </p>
+            </section>
+          ) : null}
+        </div>
+
+        <DialogFooter>
+          <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
+            {running && !running.done ? "Close (scan continues)" : "Close"}
+          </Button>
+          {!running?.done ? (
+            <Button
+              type="button"
+              onClick={() => void handleStart()}
+              disabled={busy || !confirmed || !hasAllow || !!running}
+            >
+              {busy ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden /> : <Play className="h-4 w-4" aria-hidden />}
+              {running ? "Scan running…" : "Start scan"}
+            </Button>
+          ) : null}
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
