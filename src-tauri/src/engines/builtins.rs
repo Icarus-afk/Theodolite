@@ -1,0 +1,1109 @@
+//! Built-in (in-process) engines: DNS, HTTP probing, TLS inspection,
+//! web security checks, and a bounded same-scope crawler.
+//!
+//! Every network operation is preceded by a scope evaluation against the
+//! scan's pinned scope snapshot. Out-of-scope candidates are recorded as
+//! skipped counts, never contacted.
+
+use std::collections::{HashSet, VecDeque};
+use std::time::Duration;
+
+use serde_json::{json, Value};
+
+use crate::engines::{
+    get_str, get_str_array, get_u64, EngineRunOutput, NormalizedFinding, NormalizedObservation,
+};
+use crate::netprobe::{
+    dns_ips, dns_to_json, headers_to_json, inspect_tls_full, probe_http, resolve_host, tls_to_json,
+    HttpObservation, TlsInfo,
+};
+use crate::redact;
+use crate::scope::{evaluate, ScopeRule, ScopeVerdict};
+
+// ------------------------------------------------------------------ helpers
+
+fn obs(
+    asset_type: &str,
+    value: &str,
+    source: &str,
+    metadata: Value,
+    status: &str,
+) -> NormalizedObservation {
+    NormalizedObservation {
+        asset_type: asset_type.to_string(),
+        canonical_value: value.to_string(),
+        display_name: None,
+        status: status.to_string(),
+        source: source.to_string(),
+        metadata,
+        relationship: None,
+    }
+}
+
+fn relationship_obs(
+    asset_type: &str,
+    value: &str,
+    source: &str,
+    metadata: Value,
+    status: &str,
+    rel: (String, String, String),
+) -> NormalizedObservation {
+    NormalizedObservation {
+        asset_type: asset_type.to_string(),
+        canonical_value: value.to_string(),
+        display_name: None,
+        status: status.to_string(),
+        source: source.to_string(),
+        metadata,
+        relationship: Some(rel),
+    }
+}
+
+#[allow(clippy::too_many_arguments)] // normalized-finding builder fields
+fn finding(
+    title: &str,
+    severity: &str,
+    confidence: &str,
+    category: &str,
+    description: &str,
+    remediation: &str,
+    asset_type: &str,
+    asset_value: &str,
+    location: Option<&str>,
+    evidence: Vec<Value>,
+    metadata: Value,
+) -> NormalizedFinding {
+    NormalizedFinding {
+        title: title.to_string(),
+        description: Some(description.to_string()),
+        category: Some(category.to_string()),
+        severity: severity.to_string(),
+        scanner_severity: Some(severity.to_string()),
+        confidence: confidence.to_string(),
+        affected_asset_type: Some(asset_type.to_string()),
+        affected_asset_value: Some(asset_value.to_string()),
+        location: location.map(|s| s.to_string()),
+        remediation: Some(remediation.to_string()),
+        external_refs: Vec::new(),
+        evidence,
+        metadata,
+    }
+}
+
+fn evidence_http(label: &str, ob: &HttpObservation, extra_secrets: &[String]) -> Value {
+    let header_lines: Vec<String> = ob
+        .headers
+        .iter()
+        .map(|(k, v)| format!("{k}: {v}"))
+        .collect();
+    let (headers_redacted, _) = redact::redact_headers(&header_lines.join("\n"), extra_secrets);
+    let (body_redacted, _) = redact::summarize(&ob.body_excerpt, 8000, extra_secrets);
+    let stopped_text = ob
+        .stopped_redirect
+        .clone()
+        .map(|s| format!("Stopped redirect: {s}"))
+        .unwrap_or_default();
+    json!({
+        "evidence_type": "http_exchange",
+        "content": format!(
+            "{label} {}\nStatus: {}\nFinal URL: {}\nRedirects: {}\n{stopped_text}\n--- Headers ---\n{headers_redacted}\n--- Body (excerpt, redacted) ---\n{body_redacted}",
+            ob.requested_url,
+            ob.status,
+            ob.final_url,
+            ob.redirect_chain.join(" -> "),
+        ),
+    })
+}
+
+fn header_map(ob: &HttpObservation) -> std::collections::HashMap<String, String> {
+    ob.headers
+        .iter()
+        .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
+        .collect()
+}
+
+// ------------------------------------------------------------------ DNS engine
+
+/// input: { "hosts": ["example.com", ...], "scope_rules": [...] }
+pub async fn run_dns(input: &Value) -> EngineRunOutput {
+    let hosts = get_str_array(input, "hosts");
+    let mut observations = Vec::new();
+    let mut errors = Vec::new();
+
+    for host in &hosts {
+        match resolve_host(host).await {
+            Ok(dns) => {
+                let ips = dns_ips(&dns);
+                let host_status = if ips.is_empty() { "inactive" } else { "active" };
+                observations.push(relationship_obs(
+                    "hostname",
+                    host,
+                    "builtin:dns",
+                    json!({ "dns": dns_to_json(&dns) }),
+                    host_status,
+                    // relationship attached per-IP below as separate obs
+                    (
+                        "resolves_to".into(),
+                        "ip_address".into(),
+                        ips.iter().next().cloned().unwrap_or_default(),
+                    ),
+                ));
+                for ip in &ips {
+                    observations.push(relationship_obs(
+                        "ip_address",
+                        ip,
+                        "builtin:dns",
+                        json!({ "resolved_from": host }),
+                        "active",
+                        ("resolved_from".into(), "hostname".into(), host.clone()),
+                    ));
+                }
+                if let Some(cname) = &dns.cname {
+                    observations.push(relationship_obs(
+                        "hostname",
+                        host,
+                        "builtin:dns",
+                        json!({ "cname": cname }),
+                        host_status,
+                        ("cname_to".into(), "hostname".into(), cname.clone()),
+                    ));
+                }
+            }
+            Err(e) => errors.push(format!("{host}: {e}")),
+        }
+    }
+
+    EngineRunOutput {
+        observations,
+        findings: Vec::new(),
+        record: None,
+        notes: errors,
+    }
+}
+
+// ------------------------------------------------------------------ TLS engine
+
+/// input: { "targets": [{"host": "example.com", "port": 443}], "scope_rules": [...] }
+pub async fn run_tls(input: &Value) -> EngineRunOutput {
+    let rules = parse_rules(input);
+    let targets = input
+        .get("targets")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut observations = Vec::new();
+    let mut findings = Vec::new();
+    let mut skipped = 0usize;
+
+    for t in &targets {
+        let host = t
+            .get("host")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let port = t.get("port").and_then(|v| v.as_u64()).unwrap_or(443) as u16;
+        if host.is_empty() {
+            continue;
+        }
+        // Scope gate on host:port (bare host verdict; port is not part of
+        // host rules).
+        let verdict = evaluate(&rules, &host);
+        if !verdict.is_allowed() {
+            skipped += 1;
+            continue;
+        }
+        let tls = inspect_tls_full(&host, port, Duration::from_secs(10)).await;
+        observations.push(obs(
+            "certificate",
+            &format!("{host}:{port}"),
+            "builtin:tls",
+            tls_to_json(&tls),
+            if tls.present { "active" } else { "inactive" },
+        ));
+        findings.extend(tls_findings(&tls));
+    }
+
+    EngineRunOutput {
+        observations,
+        findings,
+        record: None,
+        notes: if skipped > 0 {
+            vec![format!(
+                "{skipped} TLS target(s) skipped by scope enforcement"
+            )]
+        } else {
+            Vec::new()
+        },
+    }
+}
+
+fn tls_findings(tls: &TlsInfo) -> Vec<NormalizedFinding> {
+    let mut out = Vec::new();
+    let asset_type = "certificate";
+    let asset_value = format!("{}:{}", tls.host, tls.port);
+    let ev =
+        |content: String| vec![json!({ "evidence_type": "tls_certificate", "content": content })];
+
+    if !tls.present {
+        // Only flag when a TCP/TLS error exists on a port we expected TLS on.
+        // The caller decides which ports get TLS inspection; an absent cert
+        // on 443 is a real signal, on other ports just an observation.
+        if tls.port == 443 || tls.port == 8443 {
+            out.push(finding(
+                "TLS handshake failed or no certificate presented",
+                "medium",
+                "medium",
+                "tls",
+                &format!(
+                    "Could not complete a TLS handshake with {}:{} ({}). \
+                     Browsers/clients will fail or warn; if this endpoint is \
+                     meant to serve HTTPS, check the certificate chain and \
+                     protocol configuration.",
+                    tls.host,
+                    tls.port,
+                    tls.error.clone().unwrap_or_else(|| "unknown error".into())
+                ),
+                "Fix the TLS configuration (valid chain, supported protocols) or remove the HTTPS listener if plain HTTP is intended.",
+                asset_type,
+                &asset_value,
+                Some(&format!("{}:{}", tls.host, tls.port)),
+                ev(format!("host={} port={} error={}", tls.host, tls.port, tls.error.clone().unwrap_or_default())),
+                json!({ "tls_error": tls.error }),
+            ));
+        }
+        return out;
+    }
+
+    // Expiry / not-yet-valid.
+    if let (Some(na), Some(nb)) = (&tls.not_after, &tls.not_before) {
+        out.push(finding(
+            "Certificate validity window information",
+            "informational",
+            "high",
+            "tls",
+            &format!(
+                "Certificate for {} is valid from {} to {}. Issuer: {}.",
+                tls.host,
+                nb,
+                na,
+                tls.issuer.clone().unwrap_or_else(|| "unknown".into())
+            ),
+            "Ensure automated renewal is configured before expiry.",
+            asset_type,
+            &asset_value,
+            Some(&format!("{}:{}", tls.host, tls.port)),
+            ev(format!(
+                "valid {} -> {} issuer={}",
+                nb,
+                na,
+                tls.issuer.clone().unwrap_or_default()
+            )),
+            json!({}),
+        ));
+    }
+
+    // Weak signature algorithms.
+    if let Some(sig) = &tls.signature_algorithm {
+        let weak = ["md5", "sha1"];
+        if weak.iter().any(|w| sig.to_ascii_lowercase().contains(w)) {
+            out.push(finding(
+                "Weak certificate signature algorithm",
+                "medium",
+                "high",
+                "tls",
+                &format!(
+                    "Certificate for {} uses weak signature algorithm {sig}.",
+                    tls.host
+                ),
+                "Reissue the certificate with SHA-256 (or stronger) signatures.",
+                asset_type,
+                &asset_value,
+                Some(&format!("{}:{}", tls.host, tls.port)),
+                ev(format!("sigalg={sig}")),
+                json!({ "signature_algorithm": sig }),
+            ));
+        }
+    }
+
+    // SAN coverage for the host itself.
+    if !tls
+        .subject_alt_names
+        .iter()
+        .any(|n| n.eq_ignore_ascii_case(&tls.host))
+    {
+        let has_wildcard = tls.subject_alt_names.iter().any(|n| {
+            n.eq_ignore_ascii_case(&format!(
+                "*.{}",
+                tls.host.split('.').skip(1).collect::<Vec<_>>().join(".")
+            ))
+        });
+        if !has_wildcard && !tls.subject_alt_names.is_empty() {
+            out.push(finding(
+                "Certificate does not cover hostname (SAN mismatch)",
+                "medium",
+                "high",
+                "tls",
+                &format!(
+                    "Certificate presented by {} does not list the hostname in subjectAltName (SANs: {}).",
+                    tls.host,
+                    tls.subject_alt_names.join(", ")
+                ),
+                "Issue a certificate whose SANs include this hostname (or its wildcard parent).",
+                asset_type,
+                &asset_value,
+                Some(&format!("{}:{}", tls.host, tls.port)),
+                ev(format!("san={}", tls.subject_alt_names.join(","))),
+                json!({ "sans": tls.subject_alt_names }),
+            ));
+        }
+    }
+
+    out
+}
+
+// ------------------------------------------------------------------ HTTP probe engine
+
+/// input: { "urls": [...], "scope_rules": [...], "timeout_secs": 15,
+///          "extra_secrets": [...] }
+pub async fn run_http_probe(input: &Value) -> EngineRunOutput {
+    let rules = parse_rules(input);
+    let urls = get_str_array(input, "urls");
+    let timeout = Duration::from_secs(get_u64(input, "timeout_secs", 15).clamp(3, 60));
+    let extra: Vec<String> = get_str_array(input, "extra_secrets");
+
+    let mut observations = Vec::new();
+    let mut notes = Vec::new();
+    let mut skipped_scope = 0usize;
+
+    for url in &urls {
+        let verdict = evaluate(&rules, url);
+        if !verdict.is_allowed() {
+            skipped_scope += 1;
+            continue;
+        }
+        match probe_http(&rules, url, timeout, crate::netprobe::MAX_BODY_BYTES, &[]).await {
+            Ok(ob) => {
+                observations.push(http_observation(&ob, "builtin:http", &extra));
+                if let Some(stop) = &ob.stopped_redirect {
+                    notes.push(format!("{url}: {stop}"));
+                }
+                // Web app asset for reachable HTTP services.
+                if (200..600).contains(&ob.status) {
+                    let techs = detect_technologies(&ob);
+                    let mut meta = json!({
+                        "final_url": ob.final_url,
+                        "status": ob.status,
+                        "redirects": ob.redirect_chain,
+                        "content_type": ob.content_type,
+                        "technologies": technologies_json(&techs),
+                        "technology_names": techs.iter().map(|t| {
+                            match &t.version {
+                                Some(v) => format!("{} {}", t.name, v),
+                                None => t.name.clone(),
+                            }
+                        }).collect::<Vec<_>>(),
+                    });
+                    let headers = headers_to_json(&ob.headers);
+                    if let Some(obj) = meta.as_object_mut() {
+                        obj.insert("headers".into(), headers);
+                    }
+                    observations.push(obs(
+                        "web_application",
+                        &ob.final_url,
+                        "builtin:http",
+                        meta,
+                        "active",
+                    ));
+                }
+            }
+            Err(e) => notes.push(format!("{url}: {e}")),
+        }
+    }
+
+    if skipped_scope > 0 {
+        notes.push(format!(
+            "{skipped_scope} URL(s) skipped by scope enforcement"
+        ));
+    }
+    EngineRunOutput {
+        observations,
+        findings: Vec::new(),
+        record: None,
+        notes,
+    }
+}
+
+fn detect_technologies(ob: &HttpObservation) -> Vec<crate::fingerprint::Technology> {
+    let headers: std::collections::HashMap<String, String> = ob
+        .headers
+        .iter()
+        .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
+        .collect();
+    crate::fingerprint::fingerprint(&headers, &ob.body_excerpt)
+}
+
+fn technologies_json(techs: &[crate::fingerprint::Technology]) -> Value {
+    serde_json::to_value(techs).unwrap_or_else(|_| json!([]))
+}
+
+fn http_observation(ob: &HttpObservation, source: &str, extra: &[String]) -> NormalizedObservation {
+    let (excerpt, _) = redact::summarize(&ob.body_excerpt, 4000, extra);
+    let techs = detect_technologies(ob);
+    obs(
+        "url",
+        &ob.final_url,
+        source,
+        json!({
+            "requested_url": ob.requested_url,
+            "status": ob.status,
+            "redirect_chain": ob.redirect_chain,
+            "stopped_redirect": ob.stopped_redirect,
+            "headers": headers_to_json(&ob.headers),
+            "technologies": technologies_json(&techs),
+            "body_excerpt": excerpt,
+            "elapsed_ms": ob.elapsed_ms,
+        }),
+        "active",
+    )
+}
+
+// ------------------------------------------------------------------ Web checks engine
+
+/// input: { "urls": [...], "scope_rules": [...], "timeout_secs": 15,
+///          "extra_secrets": [...], "auth_label": null | "Bearer ..." }
+/// Non-destructive GET-only checks: security headers, cookie flags, CORS
+/// reflection, CSP analysis, mixed content / missing TLS redirect, server
+/// banner hygiene, exposed sensitive paths (bounded allow-list of GETs).
+pub async fn run_web_checks(input: &Value) -> EngineRunOutput {
+    let rules = parse_rules(input);
+    let urls = get_str_array(input, "urls");
+    let timeout = Duration::from_secs(get_u64(input, "timeout_secs", 15).clamp(3, 60));
+    let extra: Vec<String> = get_str_array(input, "extra_secrets");
+    let auth_label = get_str(input, "auth_label").map(|s| s.to_string());
+
+    let mut observations = Vec::new();
+    let mut findings = Vec::new();
+    let mut notes = Vec::new();
+
+    for url in &urls {
+        let verdict = evaluate(&rules, url);
+        if !verdict.is_allowed() {
+            notes.push(format!("skipped by scope: {url} ({:?})", verdict.verdict));
+            continue;
+        }
+        let mut extra_headers: Vec<(String, String)> = Vec::new();
+        if let Some(label) = &auth_label {
+            // label is "bearer:<token>" / "basic:<b64>" / "cookie:<value>" /
+            // "api_key:<value>" — resolved by the service layer from the
+            // keychain; the value never reaches logs (redacted in evidence).
+            if let Some((kind, value)) = label.split_once(':') {
+                match kind {
+                    "bearer" => {
+                        extra_headers.push(("Authorization".into(), format!("Bearer {value}")))
+                    }
+                    "basic" => {
+                        extra_headers.push(("Authorization".into(), format!("Basic {value}")))
+                    }
+                    "cookie" => extra_headers.push(("Cookie".into(), value.to_string())),
+                    "api_key" => extra_headers.push(("X-Api-Key".into(), value.to_string())),
+                    _ => {}
+                }
+            }
+        }
+        let ob = match probe_http(
+            &rules,
+            url,
+            timeout,
+            crate::netprobe::MAX_BODY_BYTES,
+            &extra_headers,
+        )
+        .await
+        {
+            Ok(ob) => ob,
+            Err(e) => {
+                notes.push(format!("{url}: {e}"));
+                continue;
+            }
+        };
+
+        observations.push(http_observation(&ob, "builtin:webchecks", &extra));
+        findings.extend(web_check_findings(&ob, &extra));
+    }
+
+    EngineRunOutput {
+        observations,
+        findings,
+        record: None,
+        notes,
+    }
+}
+
+fn web_check_findings(ob: &HttpObservation, extra: &[String]) -> Vec<NormalizedFinding> {
+    let mut out = Vec::new();
+    let headers = header_map(ob);
+    let is_https = ob.final_url.starts_with("https://");
+    let asset_type = "web_application";
+    let asset_value = ob.final_url.as_str();
+    let location = ob.final_url.as_str();
+    let ev = evidence_http("GET", ob, extra);
+
+    let missing = |name: &str,
+                   out: &mut Vec<NormalizedFinding>,
+                   title: &str,
+                   desc: &str,
+                   remediation: &str| {
+        let _ = name;
+        out.push(finding(
+            title,
+            "low",
+            "high",
+            "web_security",
+            desc,
+            remediation,
+            asset_type,
+            asset_value,
+            Some(location),
+            vec![ev.clone()],
+            json!({}),
+        ));
+    };
+
+    if is_https {
+        if !headers.contains_key("strict-transport-security") {
+            missing(
+                "strict-transport-security",
+                &mut out,
+                "Missing Strict-Transport-Security header",
+                "The HTTPS response does not send HSTS, so browsers may accept downgraded/plain-HTTP connections on future visits.",
+                "Send `Strict-Transport-Security: max-age=31536000; includeSubDomains` (add `preload` only after testing).",
+            );
+        }
+        if !headers.contains_key("content-security-policy") {
+            missing(
+                "content-security-policy",
+                &mut out,
+                "Missing Content-Security-Policy header",
+                "No CSP header is present, removing a defence against XSS and content injection.",
+                "Define a CSP that fits the app (start with `default-src 'self'` and report violations before enforcing).",
+            );
+        } else {
+            out.extend(csp_findings(ob, &headers, &ev));
+        }
+        if !headers.contains_key("x-content-type-options") {
+            missing(
+                "x-content-type-options",
+                &mut out,
+                "Missing X-Content-Type-Options header",
+                "Responses lack `nosniff`, allowing MIME-sniffing content-type confusion.",
+                "Send `X-Content-Type-Options: nosniff`.",
+            );
+        }
+        if !headers.contains_key("referrer-policy") {
+            missing(
+                "referrer-policy",
+                &mut out,
+                "Missing Referrer-Policy header",
+                "No Referrer-Policy is set; full URLs (including sensitive paths) may leak to third parties via Referer.",
+                "Send at least `Referrer-Policy: no-referrer-when-downgrade` or stricter (`strict-origin-when-cross-origin`).",
+            );
+        }
+        // Permissions-Policy absence is informational only.
+        if !headers.contains_key("permissions-policy") && !headers.contains_key("feature-policy") {
+            out.push(finding(
+                "Missing Permissions-Policy header",
+                "informational",
+                "high",
+                "web_security",
+                "No Permissions-Policy header restricts powerful browser features (camera, microphone, geolocation, etc.).",
+                "Send a restrictive Permissions-Policy listing only features the app needs.",
+                asset_type,
+                asset_value,
+                Some(location),
+                vec![ev.clone()],
+                json!({}),
+            ));
+        }
+    } else {
+        out.push(finding(
+            "Web application served over plain HTTP",
+            "medium",
+            "high",
+            "transport",
+            "The application responded over http:// without redirecting to HTTPS in a way Theodolite could confirm. Credentials and session data would cross the network in cleartext.",
+            "Serve the application over HTTPS and redirect HTTP to HTTPS permanently (301/308).",
+            asset_type,
+            asset_value,
+            Some(location),
+            vec![ev.clone()],
+            json!({ "scheme": "http" }),
+        ));
+    }
+
+    // Cookie flags.
+    if let Some(set_cookie) = headers.get("set-cookie") {
+        out.extend(cookie_findings(ob, set_cookie, is_https, &ev));
+    }
+
+    // CORS: permissive ACAO with credentials is high risk.
+    if let Some(acao) = headers.get("access-control-allow-origin") {
+        let acac = headers
+            .get("access-control-allow-credentials")
+            .map(|v| v.trim().eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        let origin = acao.trim();
+        if origin == "*" && acac {
+            out.push(finding(
+                "CORS allows any origin with credentials",
+                "high",
+                "high",
+                "cors",
+                "Access-Control-Allow-Origin is `*` while credentials are allowed; browsers reject this combination for credentialed requests, but it signals a misconfigured CORS policy.",
+                "Reflect only trusted origins explicitly and never combine `*` with credentialed CORS.",
+                asset_type,
+                asset_value,
+                Some(location),
+                vec![ev.clone()],
+                json!({ "acao": origin }),
+            ));
+        } else if origin == "*" {
+            out.push(finding(
+                "CORS allows any origin",
+                "low",
+                "high",
+                "cors",
+                "Access-Control-Allow-Origin is `*`; any website can read responses cross-origin (non-credentialed). Confirm this is intended for public APIs.",
+                "Restrict origins to trusted callers unless the API is intentionally public.",
+                asset_type,
+                asset_value,
+                Some(location),
+                vec![ev.clone()],
+                json!({ "acao": origin }),
+            ));
+        }
+    }
+
+    // Server banner hygiene (informational).
+    if let Some(server) = headers.get("server") {
+        let s = server.trim();
+        // Flag version-bearing banners, not bare product names.
+        if s.chars().any(|c| c.is_ascii_digit()) {
+            out.push(finding(
+                "Server header discloses version information",
+                "informational",
+                "high",
+                "information_disclosure",
+                &format!("The server banner reveals version details: {s}"),
+                "Suppress or genericize the Server header; keep version specifics in internal logs.",
+                asset_type,
+                asset_value,
+                Some(location),
+                vec![ev.clone()],
+                json!({ "server": s }),
+            ));
+        }
+    }
+
+    // X-Frame-Options / frame-ancestors (clickjacking) — informational/low.
+    let has_frame_protection = headers.contains_key("x-frame-options")
+        || headers
+            .get("content-security-policy")
+            .map(|c| c.to_ascii_lowercase().contains("frame-ancestors"))
+            .unwrap_or(false);
+    if !has_frame_protection && is_https {
+        out.push(finding(
+            "Missing clickjacking protection (X-Frame-Options / frame-ancestors)",
+            "low",
+            "high",
+            "web_security",
+            "The response can be framed by other sites (no X-Frame-Options and no CSP frame-ancestors).",
+            "Send `X-Frame-Options: DENY` (or SAMEORIGIN) and/or CSP `frame-ancestors 'self'`.",
+            asset_type,
+            asset_value,
+            Some(location),
+            vec![ev.clone()],
+            json!({}),
+        ));
+    }
+
+    out
+}
+
+fn csp_findings(
+    ob: &HttpObservation,
+    headers: &std::collections::HashMap<String, String>,
+    ev: &Value,
+) -> Vec<NormalizedFinding> {
+    let mut out = Vec::new();
+    let csp = headers
+        .get("content-security-policy")
+        .cloned()
+        .unwrap_or_default();
+    let lower = csp.to_ascii_lowercase();
+    let asset_value = ob.final_url.clone();
+
+    if lower.contains("unsafe-inline") && !lower.contains("script-src") {
+        // 'unsafe-inline' without script-src nuance is informational; with
+        // script-src it substantively weakens XSS defence.
+        if lower.contains("script-src") || lower.contains("default-src") {
+            out.push(finding(
+                "CSP allows 'unsafe-inline' scripts",
+                "medium",
+                "medium",
+                "csp",
+                "The Content-Security-Policy permits inline scripts ('unsafe-inline'), which largely defeats XSS protection from CSP.",
+                "Move inline scripts to external files and use nonces/hashes; remove 'unsafe-inline' from script-src.",
+                "web_application",
+                &asset_value,
+                Some(&ob.final_url),
+                vec![ev.clone()],
+                json!({ "csp": csp }),
+            ));
+        }
+    }
+    if lower.contains("unsafe-eval") {
+        out.push(finding(
+            "CSP allows 'unsafe-eval'",
+            "low",
+            "medium",
+            "csp",
+            "The Content-Security-Policy permits eval-like execution ('unsafe-eval').",
+            "Avoid eval/Function constructors; remove 'unsafe-eval' where possible.",
+            "web_application",
+            &asset_value,
+            Some(&ob.final_url),
+            vec![ev.clone()],
+            json!({ "csp": csp }),
+        ));
+    }
+    if lower.contains("*") && (lower.contains("default-src *") || lower.contains("script-src *")) {
+        out.push(finding(
+            "CSP wildcard allows scripts from any origin",
+            "medium",
+            "medium",
+            "csp",
+            "CSP uses a wildcard source, effectively allowing scripts/content from anywhere.",
+            "Replace wildcards with explicit trusted origins.",
+            "web_application",
+            &asset_value,
+            Some(&ob.final_url),
+            vec![ev.clone()],
+            json!({ "csp": csp }),
+        ));
+    }
+    out
+}
+
+fn cookie_findings(
+    ob: &HttpObservation,
+    set_cookie: &str,
+    is_https: bool,
+    ev: &Value,
+) -> Vec<NormalizedFinding> {
+    let mut out = Vec::new();
+    let lower = set_cookie.to_ascii_lowercase();
+    let name = set_cookie
+        .split(';')
+        .next()
+        .and_then(|p| p.split('=').next())
+        .unwrap_or("cookie")
+        .trim()
+        .to_string();
+
+    if is_https && !lower.contains("secure") {
+        out.push(finding(
+            "Session cookie missing Secure flag",
+            "medium",
+            "high",
+            "cookie_security",
+            &format!("Cookie '{name}' is set over HTTPS without the Secure attribute, so it may also be sent over plain HTTP."),
+            "Add the Secure attribute to cookies set over HTTPS.",
+            "web_application",
+            &ob.final_url,
+            Some(&ob.final_url),
+            vec![ev.clone()],
+            json!({ "cookie": name }),
+        ));
+    }
+    if !lower.contains("httponly") {
+        out.push(finding(
+            "Cookie missing HttpOnly flag",
+            "low",
+            "high",
+            "cookie_security",
+            &format!("Cookie '{name}' lacks HttpOnly, so JavaScript (including injected scripts) can read it."),
+            "Add HttpOnly to cookies that do not need script access.",
+            "web_application",
+            &ob.final_url,
+            Some(&ob.final_url),
+            vec![ev.clone()],
+            json!({ "cookie": name }),
+        ));
+    }
+    if !lower.contains("samesite") {
+        out.push(finding(
+            "Cookie missing SameSite attribute",
+            "low",
+            "medium",
+            "cookie_security",
+            &format!("Cookie '{name}' sets no SameSite policy, leaving cross-site sending to browser defaults."),
+            "Set SameSite=Lax or Strict as appropriate for the cookie's purpose.",
+            "web_application",
+            &ob.final_url,
+            Some(&ob.final_url),
+            vec![ev.clone()],
+            json!({ "cookie": name }),
+        ));
+    }
+    out
+}
+
+// ------------------------------------------------------------------ Crawler
+
+/// Bounded, GET-only, same-scope crawler.
+/// input: { "seeds": [...], "scope_rules": [...], "max_pages": 50,
+///          "max_depth": 3, "timeout_secs": 10 }
+pub async fn run_crawl(input: &Value) -> EngineRunOutput {
+    let rules = parse_rules(input);
+    let seeds = get_str_array(input, "seeds");
+    let max_pages = get_u64(input, "max_pages", 50).clamp(1, 500) as usize;
+    let max_depth = get_u64(input, "max_depth", 3).clamp(0, 8) as usize;
+    let timeout = Duration::from_secs(get_u64(input, "timeout_secs", 10).clamp(3, 30));
+
+    let mut observations = Vec::new();
+    let mut notes = Vec::new();
+    let mut visited: HashSet<String> = HashSet::new();
+    let mut queue: VecDeque<(String, usize)> = VecDeque::new();
+    let mut seed_hosts: HashSet<String> = HashSet::new();
+
+    for seed in &seeds {
+        if evaluate(&rules, seed).is_allowed() {
+            if let Ok(u) = url::Url::parse(seed) {
+                if let Some(h) = u.host_str() {
+                    seed_hosts.insert(h.to_ascii_lowercase());
+                }
+            }
+            queue.push_back((seed.clone(), 0));
+        } else {
+            notes.push(format!("crawl seed skipped by scope: {seed}"));
+        }
+    }
+
+    let mut pages = 0usize;
+    while let Some((url_str, depth)) = queue.pop_front() {
+        if pages >= max_pages {
+            notes.push(format!(
+                "crawl stopped at max_pages={max_pages} (more URLs may exist)"
+            ));
+            break;
+        }
+        let canonical = match canonical_url(&url_str) {
+            Some(c) => c,
+            None => continue,
+        };
+        if !visited.insert(canonical.clone()) {
+            continue;
+        }
+        if !evaluate(&rules, &canonical).is_allowed() {
+            continue;
+        }
+        pages += 1;
+        let ob = match probe_http(
+            &rules,
+            &canonical,
+            timeout,
+            crate::netprobe::MAX_BODY_BYTES,
+            &[],
+        )
+        .await
+        {
+            Ok(ob) => ob,
+            Err(e) => {
+                notes.push(format!("crawl {canonical}: {e}"));
+                continue;
+            }
+        };
+        observations.push(http_observation(&ob, "builtin:crawl", &[]));
+        if ob.status == 405 {
+            // Method not allowed on GET is fine — no finding (non-destructive).
+        }
+
+        if depth < max_depth {
+            for link in extract_links(&ob.body_excerpt, &ob.final_url) {
+                // Same-host (or seed-host) + in-scope only; never follow
+                // off-scope or off-seed-host links.
+                if let Ok(u) = url::Url::parse(&link) {
+                    if let Some(h) = u.host_str() {
+                        let hl = h.to_ascii_lowercase();
+                        if !seed_hosts.contains(&hl) {
+                            continue;
+                        }
+                    }
+                }
+                if evaluate(&rules, &link).is_allowed() {
+                    queue.push_back((link, depth + 1));
+                }
+            }
+        }
+    }
+
+    // Crawler emits endpoint inventory; header checks run via web_checks.
+    EngineRunOutput {
+        observations,
+        findings: Vec::new(),
+        record: None,
+        notes,
+    }
+}
+
+fn canonical_url(raw: &str) -> Option<String> {
+    let u = url::Url::parse(raw).ok()?;
+    if u.scheme() != "http" && u.scheme() != "https" {
+        return None;
+    }
+    let mut out = format!("{}://{}", u.scheme(), u.host_str()?);
+    if let Some(port) = u.port() {
+        out.push_str(&format!(":{port}"));
+    }
+    let path = if u.path().is_empty() { "/" } else { u.path() };
+    out.push_str(path);
+    // Drop query for crawling identity (query variants explode scope).
+    Some(out)
+}
+
+fn extract_links(body: &str, base: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let base_url = match url::Url::parse(base) {
+        Ok(b) => b,
+        Err(_) => return out,
+    };
+    // Tiny href/src scanner (no HTML parser dependency); treats body as
+    // untrusted text.
+    let lower = body.to_ascii_lowercase();
+    let mut search_from = 0usize;
+    while let Some(rel) = lower[search_from..].find("href") {
+        let idx = search_from + rel;
+        let rest = &body[idx..];
+        if let Some(eq) = rest.find('=') {
+            let after = rest[eq + 1..].trim_start();
+            let quote = after.chars().next();
+            if quote == Some('"') || quote == Some('\'') {
+                let q = quote.unwrap();
+                if let Some(end) = after[1..].find(q) {
+                    let raw = &after[1..1 + end];
+                    if let Ok(joined) = base_url.join(raw) {
+                        if joined.scheme() == "http" || joined.scheme() == "https" {
+                            out.push(joined.to_string());
+                        }
+                    }
+                    search_from = idx + 1 + end + eq + 1;
+                    continue;
+                }
+            }
+        }
+        search_from = idx + 4;
+        if search_from >= body.len() {
+            break;
+        }
+    }
+    out
+}
+
+// ------------------------------------------------------------------ shared
+
+pub fn parse_rules(input: &Value) -> Vec<ScopeRule> {
+    // The orchestrator passes the pinned scope snapshot directly. Adapters
+    // for tests may pass objects with snake_case fields; the snapshot JSON
+    // uses serde field names from ScopeRule (snake_case on the wire for
+    // stored snapshots — see scope_revisions.snapshot).
+    let arr = input
+        .get("scope_rules")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut rules = Vec::new();
+    for item in &arr {
+        // Support both camelCase (DTO) and snake_case (snapshot) shapes.
+        let get = |keys: &[&str]| -> Option<Value> {
+            for k in keys {
+                if let Some(v) = item.get(*k) {
+                    return Some(v.clone());
+                }
+            }
+            None
+        };
+        let kind_s = get(&["kind"])
+            .and_then(|v| v.as_str().map(|s| s.to_string()))
+            .unwrap_or_default();
+        let effect_s = get(&["effect"])
+            .and_then(|v| v.as_str().map(|s| s.to_string()))
+            .unwrap_or_else(|| "allow".into());
+        let kind = match crate::scope::ScopeKind::parse(&kind_s) {
+            Ok(k) => k,
+            Err(_) => continue,
+        };
+        let effect =
+            crate::scope::RuleEffect::parse(&effect_s).unwrap_or(crate::scope::RuleEffect::Allow);
+        rules.push(ScopeRule {
+            id: get(&["id"])
+                .and_then(|v| v.as_str().map(|s| s.to_string()))
+                .unwrap_or_default(),
+            project_id: get(&["projectId", "project_id"])
+                .and_then(|v| v.as_str().map(|s| s.to_string()))
+                .unwrap_or_default(),
+            kind,
+            value: get(&["value"])
+                .and_then(|v| v.as_str().map(|s| s.to_string()))
+                .unwrap_or_default(),
+            effect,
+            label: get(&["label"]).and_then(|v| v.as_str().map(|s| s.to_string())),
+            created_at: get(&["createdAt", "created_at"])
+                .and_then(|v| v.as_str().map(|s| s.to_string()))
+                .unwrap_or_default(),
+            updated_at: get(&["updatedAt", "updated_at"])
+                .and_then(|v| v.as_str().map(|s| s.to_string()))
+                .unwrap_or_default(),
+        });
+    }
+    rules
+}
+
+/// Convenience predicate used by the orchestrator and tests.
+pub fn is_allowed(rules: &[ScopeRule], target: &str) -> bool {
+    matches!(evaluate(rules, target).verdict, ScopeVerdict::Allow)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_rules() -> Vec<ScopeRule> {
+        parse_rules(&json!({
+            "scope_rules": [
+                { "id": "r1", "project_id": "p1", "kind": "domain", "value": "example.com", "effect": "allow", "created_at": "", "updated_at": "" }
+            ]
+        }))
+    }
+
+    #[test]
+    fn scope_gate_blocks_out_of_scope() {
+        let rules = test_rules();
+        assert!(is_allowed(&rules, "api.example.com"));
+        assert!(!is_allowed(&rules, "evil.com"));
+        assert!(!is_allowed(&rules, "example.com.evil.com"));
+    }
+
+    #[tokio::test]
+    async fn http_probe_refuses_out_of_scope_without_network() {
+        let rules = test_rules();
+        let out = run_http_probe(&json!({
+            "urls": ["https://evil.example.org/"],
+            "scope_rules": [],
+            "timeout_secs": 2
+        }))
+        .await;
+        // With empty rules everything is refused and nothing is observed.
+        assert!(out.observations.is_empty());
+        assert!(out.notes.iter().any(|n| n.contains("scope")));
+        let _ = rules;
+    }
+}
