@@ -7,6 +7,7 @@ import { useToast } from "@/context/ToastContext";
 import { useAsync } from "@/lib/hooks";
 import * as api from "@/lib/api/client";
 import type { CveLookupResult, Finding } from "@/lib/api/types";
+import type { NvdKeyStatus } from "@/lib/api/client";
 import { toApiError } from "@/lib/api/types";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -111,11 +112,21 @@ export function CvePage() {
     }
   };
 
+  const keyStatusReq = useAsync(
+    async () => {
+      if (!profileId) return null;
+      return api.getNvdKeyStatus(profileId);
+    },
+    [profileId, result?.checkedAt],
+  );
+  const keyStatus: NvdKeyStatus | null = keyStatusReq.data;
+
   const handleSaveKey = async () => {
     if (!profileId) return;
     setKeyBusy(true);
     try {
       await api.setNvdApiKey(profileId, nvdKey.trim());
+      await keyStatusReq.refetch();
       toast.success(
         nvdKey.trim() ? "NVD API key saved" : "NVD API key cleared",
         "Stored locally; used only for NVD rate limits. Never logged.",
@@ -335,8 +346,25 @@ export function CvePage() {
                   or included in reports. Detection also honors the{" "}
                   <code className="font-mono">NVD_API_KEY</code> environment variable.
                 </p>
+                {keyStatus?.saved ? (
+                  <p className="mt-2 flex flex-wrap items-center gap-2 text-xs" role="status">
+                    <Badge variant="success">Key saved</Badge>
+                    <span className="font-mono text-muted-foreground">{keyStatus.masked}</span>
+                    <span className="text-muted-foreground">via {keyStatus.source}</span>
+                    <span className="text-muted-foreground">— lookup uses it automatically</span>
+                  </p>
+                ) : keyStatusReq.loading ? (
+                  <p className="mt-2 flex items-center gap-1.5 text-xs text-muted-foreground">
+                    <Loader2 className="h-3 w-3 animate-spin" aria-hidden /> Checking saved key…
+                  </p>
+                ) : (
+                  <p className="mt-2 text-xs text-muted-foreground" role="status">
+                    No key saved — lookups pace at the public rate limit. Save one above or set{" "}
+                    <code className="font-mono">NVD_API_KEY</code> in the environment.
+                  </p>
+                )}
                 <div className="mt-3 space-y-2">
-                  <Label htmlFor="nvd-key">NVD API key</Label>
+                  <Label htmlFor="nvd-key">{keyStatus?.saved ? "Replace or clear key" : "NVD API key"}</Label>
                   <Input
                     id="nvd-key"
                     type="password"

@@ -571,8 +571,10 @@ export const setAvatar = (profileId: string, imageBase64: string) =>
 export const clearAvatar = (profileId: string) =>
   call<void>("clear_avatar_cmd", { profileId });
 
-export const getScanLogs = (profileId: string, scanId: string, limit = 2000) =>
-  call<ScanLog[]>("get_scan_logs_cmd", { profileId, scanId, limit });
+export const getScanLogs = (profileId: string, scanId: string, limit = 2000) => {
+  if (!scanId) return Promise.resolve([] as ScanLog[]);
+  return call<ScanLog[]>("get_scan_logs_cmd", { profileId, scanId, limit });
+};
 
 // ------------------------------------------------------------------ robust scheduling
 
@@ -584,3 +586,12 @@ export const installScheduler = (profileId: string) =>
 
 export const removeScheduler = (profileId: string) =>
   call<void>("remove_scheduler_cmd", { profileId });
+
+export interface NvdKeyStatus {
+  saved: boolean;
+  source: "settings" | "environment" | "none";
+  masked: string | null;
+}
+
+export const getNvdKeyStatus = (profileId: string) =>
+  call<NvdKeyStatus>("get_nvd_key_status_cmd", { profileId });

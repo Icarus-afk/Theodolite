@@ -14,7 +14,7 @@ use crate::engines::{
     get_str, get_str_array, get_u64, EngineRunOutput, NormalizedFinding, NormalizedObservation,
 };
 use crate::netprobe::{
-    dns_ips, dns_to_json, headers_to_json, inspect_tls_full, probe_http, resolve_host, tls_to_json,
+    dns_ips, dns_to_json, headers_to_json, inspect_tls_full, probe_http, tls_to_json,
     HttpObservation, TlsInfo,
 };
 use crate::redact;
@@ -126,22 +126,108 @@ fn header_map(ob: &HttpObservation) -> std::collections::HashMap<String, String>
 
 /// input: { "hosts": ["example.com", ...], "scope_rules": [...] }
 pub async fn run_dns(input: &Value) -> EngineRunOutput {
+    run_dns_cancel(input, None).await
+}
+
+/// DNS with optional cancellation flag (checked between batches).
+pub async fn run_dns_cancel(
+    input: &Value,
+    cancel: Option<&tokio::sync::watch::Receiver<bool>>,
+) -> EngineRunOutput {
     let hosts = get_str_array(input, "hosts");
+    let concurrency = get_u64(input, "concurrency", 16).clamp(1, 64) as usize;
     let mut observations = Vec::new();
     let mut errors = Vec::new();
 
+    // One shared resolver + bounded parallelism (was: fresh resolver and
+    // strictly sequential per host — minutes on large inventories).
+    let resolver = match crate::netprobe::shared_resolver() {
+        Ok(r) => r,
+        Err(e) => {
+            return EngineRunOutput {
+                observations,
+                findings: Vec::new(),
+                record: None,
+                notes: vec![format!("DNS resolver unavailable: {e}")],
+            };
+        }
+    };
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(concurrency));
+    let mut join_set = tokio::task::JoinSet::new();
     for host in &hosts {
-        match resolve_host(host).await {
-            Ok(dns) => {
+        if let Some(rx) = cancel {
+            if *rx.borrow() {
+                errors.push("DNS cancelled by user".into());
+                break;
+            }
+        }
+        let permit = sem.clone().acquire_owned().await;
+        let Ok(permit) = permit else { break };
+        let resolver_c = resolver.clone();
+        let host_c = host.clone();
+        join_set.spawn(async move {
+            let _permit = permit;
+            let host_for_err = host_c.clone();
+            crate::netprobe::resolve_host_with(&resolver_c, &host_c)
+                .await
+                .map(|dns| (host_c, Ok(dns)))
+                .unwrap_or_else(|e| (host_for_err, Err(e.to_string())))
+        });
+        // Drain completed tasks opportunistically to bound memory.
+        while let Some(done) = join_set.try_join_next() {
+            match done {
+                Ok((host, Ok(dns))) => {
+                    let ips = dns_ips(&dns);
+                    let host_status = if ips.is_empty() { "inactive" } else { "active" };
+                    observations.push(relationship_obs(
+                        "hostname",
+                        &host,
+                        "builtin:dns",
+                        json!({ "dns": dns_to_json(&dns) }),
+                        host_status,
+                        (
+                            "resolves_to".into(),
+                            "ip_address".into(),
+                            ips.iter().next().cloned().unwrap_or_default(),
+                        ),
+                    ));
+                    for ip in &ips {
+                        observations.push(relationship_obs(
+                            "ip_address",
+                            ip,
+                            "builtin:dns",
+                            json!({ "resolved_from": host }),
+                            "active",
+                            ("resolved_from".into(), "hostname".into(), host.clone()),
+                        ));
+                    }
+                    if let Some(cname) = &dns.cname {
+                        observations.push(relationship_obs(
+                            "hostname",
+                            &host,
+                            "builtin:dns",
+                            json!({ "cname": cname }),
+                            host_status,
+                            ("cname_to".into(), "hostname".into(), cname.clone()),
+                        ));
+                    }
+                }
+                Ok((host, Err(e))) => errors.push(format!("{host}: {e}")),
+                Err(e) => errors.push(format!("dns task failed: {e}")),
+            }
+        }
+    }
+    while let Some(done) = join_set.join_next().await {
+        match done {
+            Ok((host, Ok(dns))) => {
                 let ips = dns_ips(&dns);
                 let host_status = if ips.is_empty() { "inactive" } else { "active" };
                 observations.push(relationship_obs(
                     "hostname",
-                    host,
+                    &host,
                     "builtin:dns",
                     json!({ "dns": dns_to_json(&dns) }),
                     host_status,
-                    // relationship attached per-IP below as separate obs
                     (
                         "resolves_to".into(),
                         "ip_address".into(),
@@ -161,7 +247,7 @@ pub async fn run_dns(input: &Value) -> EngineRunOutput {
                 if let Some(cname) = &dns.cname {
                     observations.push(relationship_obs(
                         "hostname",
-                        host,
+                        &host,
                         "builtin:dns",
                         json!({ "cname": cname }),
                         host_status,
@@ -169,10 +255,15 @@ pub async fn run_dns(input: &Value) -> EngineRunOutput {
                     ));
                 }
             }
-            Err(e) => errors.push(format!("{host}: {e}")),
+            Ok((host, Err(e))) => errors.push(format!("{host}: {e}")),
+            Err(e) => errors.push(format!("dns task failed: {e}")),
         }
     }
-
+    if let Some(rx) = cancel {
+        if *rx.borrow() {
+            errors.push("DNS cancelled; partial results preserved".into());
+        }
+    }
     EngineRunOutput {
         observations,
         findings: Vec::new(),
@@ -185,17 +276,28 @@ pub async fn run_dns(input: &Value) -> EngineRunOutput {
 
 /// input: { "targets": [{"host": "example.com", "port": 443}], "scope_rules": [...] }
 pub async fn run_tls(input: &Value) -> EngineRunOutput {
+    run_tls_cancel(input, None).await
+}
+
+/// TLS inspection with bounded parallelism + cancellation.
+pub async fn run_tls_cancel(
+    input: &Value,
+    cancel: Option<&tokio::sync::watch::Receiver<bool>>,
+) -> EngineRunOutput {
     let rules = parse_rules(input);
-    let targets = input
+    let all_targets = input
         .get("targets")
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
+    let concurrency = get_u64(input, "concurrency", 12).clamp(1, 64) as usize;
     let mut observations = Vec::new();
     let mut findings = Vec::new();
     let mut skipped = 0usize;
 
-    for t in &targets {
+    // Scope-filter first.
+    let mut targets: Vec<(String, u16)> = Vec::new();
+    for t in &all_targets {
         let host = t
             .get("host")
             .and_then(|v| v.as_str())
@@ -205,35 +307,57 @@ pub async fn run_tls(input: &Value) -> EngineRunOutput {
         if host.is_empty() {
             continue;
         }
-        // Scope gate on host:port (bare host verdict; port is not part of
-        // host rules).
-        let verdict = evaluate(&rules, &host);
-        if !verdict.is_allowed() {
+        if evaluate(&rules, &host).is_allowed() {
+            targets.push((host, port));
+        } else {
             skipped += 1;
-            continue;
         }
-        let tls = inspect_tls_full(&host, port, Duration::from_secs(10)).await;
-        observations.push(obs(
-            "certificate",
-            &format!("{host}:{port}"),
-            "builtin:tls",
-            tls_to_json(&tls),
-            if tls.present { "active" } else { "inactive" },
-        ));
-        findings.extend(tls_findings(&tls));
     }
-
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(concurrency));
+    let mut join_set = tokio::task::JoinSet::new();
+    for (host, port) in &targets {
+        if let Some(rx) = cancel {
+            if *rx.borrow() {
+                break;
+            }
+        }
+        let Ok(permit) = sem.clone().acquire_owned().await else {
+            break;
+        };
+        let (h, pr) = (host.clone(), *port);
+        join_set.spawn(async move {
+            let _permit = permit;
+            let tls = inspect_tls_full(&h, pr, Duration::from_secs(10)).await;
+            (tls.host.clone(), tls.port, tls)
+        });
+    }
+    while let Some(done) = join_set.join_next().await {
+        if let Ok((_h, _pr, tls)) = done {
+            observations.push(obs(
+                "certificate",
+                &format!("{}:{}", tls.host, tls.port),
+                "builtin:tls",
+                tls_to_json(&tls),
+                if tls.present { "active" } else { "inactive" },
+            ));
+            findings.extend(tls_findings(&tls));
+        }
+    }
+    if skipped > 0 {
+        return EngineRunOutput {
+            observations,
+            findings,
+            record: None,
+            notes: vec![format!(
+                "{skipped} TLS target(s) skipped by scope enforcement"
+            )],
+        };
+    }
     EngineRunOutput {
         observations,
         findings,
         record: None,
-        notes: if skipped > 0 {
-            vec![format!(
-                "{skipped} TLS target(s) skipped by scope enforcement"
-            )]
-        } else {
-            Vec::new()
-        },
+        notes: Vec::new(),
     }
 }
 
@@ -366,28 +490,69 @@ fn tls_findings(tls: &TlsInfo) -> Vec<NormalizedFinding> {
 /// input: { "urls": [...], "scope_rules": [...], "timeout_secs": 15,
 ///          "extra_secrets": [...] }
 pub async fn run_http_probe(input: &Value) -> EngineRunOutput {
+    run_http_probe_cancel(input, None).await
+}
+
+/// HTTP probe with bounded parallelism + cancellation (checked per batch).
+pub async fn run_http_probe_cancel(
+    input: &Value,
+    cancel: Option<&tokio::sync::watch::Receiver<bool>>,
+) -> EngineRunOutput {
     let rules = parse_rules(input);
     let urls = get_str_array(input, "urls");
     let timeout = Duration::from_secs(get_u64(input, "timeout_secs", 15).clamp(3, 60));
     let extra: Vec<String> = get_str_array(input, "extra_secrets");
+    let concurrency = get_u64(input, "concurrency", 10).clamp(1, 64) as usize;
 
     let mut observations = Vec::new();
     let mut notes = Vec::new();
     let mut skipped_scope = 0usize;
 
+    // Scope-filter first (cheap), then probe concurrently.
+    let mut targets: Vec<String> = Vec::new();
     for url in &urls {
-        let verdict = evaluate(&rules, url);
-        if !verdict.is_allowed() {
+        if evaluate(&rules, url).is_allowed() {
+            targets.push(url.clone());
+        } else {
             skipped_scope += 1;
-            continue;
         }
-        match probe_http(&rules, url, timeout, crate::netprobe::MAX_BODY_BYTES, &[]).await {
-            Ok(ob) => {
+    }
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(concurrency));
+    let mut join_set = tokio::task::JoinSet::new();
+    for url in &targets {
+        if let Some(rx) = cancel {
+            if *rx.borrow() {
+                notes.push("HTTP probing cancelled by user; partial results preserved".into());
+                break;
+            }
+        }
+        let Ok(permit) = sem.clone().acquire_owned().await else {
+            break;
+        };
+        let rules_c = rules.clone();
+        let url_c = url.clone();
+        join_set.spawn(async move {
+            let _permit = permit;
+            let url_for_err = url_c.clone();
+            probe_http(
+                &rules_c,
+                &url_c,
+                timeout,
+                crate::netprobe::MAX_BODY_BYTES,
+                &[],
+            )
+            .await
+            .map(|ob| (url_c, Ok(ob)))
+            .unwrap_or_else(|e| (url_for_err, Err(e.to_string())))
+        });
+    }
+    while let Some(done) = join_set.join_next().await {
+        match done {
+            Ok((url, Ok(ob))) => {
                 observations.push(http_observation(&ob, "builtin:http", &extra));
                 if let Some(stop) = &ob.stopped_redirect {
                     notes.push(format!("{url}: {stop}"));
                 }
-                // Web app asset for reachable HTTP services.
                 if (200..600).contains(&ob.status) {
                     let techs = detect_technologies(&ob);
                     let mut meta = json!({
@@ -416,7 +581,8 @@ pub async fn run_http_probe(input: &Value) -> EngineRunOutput {
                     ));
                 }
             }
-            Err(e) => notes.push(format!("{url}: {e}")),
+            Ok((url, Err(e))) => notes.push(format!("{url}: {e}")),
+            Err(e) => notes.push(format!("http task failed: {e}")),
         }
     }
 

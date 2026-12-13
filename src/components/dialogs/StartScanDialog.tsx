@@ -12,6 +12,7 @@ import {
 } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
+import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
 import {
   Select,
@@ -31,6 +32,17 @@ import type {
   ScanProgressEvent,
 } from "@/lib/api/types";
 import { toApiError } from "@/lib/api/types";
+
+const ALL_STAGES_UI = [
+  { id: "subdomain_passive", label: "Passive subdomains", hint: "subfinder/amass enumeration" },
+  { id: "dns_resolve", label: "DNS resolution", hint: "Records + IP mapping" },
+  { id: "http_probe", label: "HTTP probing", hint: "Reachability + fingerprinting" },
+  { id: "web_checks", label: "Web checks", hint: "Headers, cookies, CORS, CSP" },
+  { id: "tls_inspect", label: "TLS inspection", hint: "Certificates + TLS findings" },
+  { id: "port_scan", label: "Port scan", hint: "TCP services (nmap/naabu)" },
+  { id: "crawl", label: "Crawl", hint: "Bounded GET endpoint discovery" },
+  { id: "template_checks", label: "Template checks", hint: "Nuclei safe templates" },
+] as const;
 
 interface RunningScan {
   scanId: string;
@@ -101,11 +113,48 @@ export function StartScanDialog({
     };
   }, []);
 
+  const [customStages, setCustomStages] = useState<string[] | null>(null);
+  const [saveName, setSaveName] = useState("");
+  const [savingProfile, setSavingProfile] = useState(false);
+
   const selectedProfile = profiles.find((p) => p.name === profileKey || p.id === profileKey);
   const stagesPreview: string[] =
     (selectedProfile?.config?.stages as string[] | undefined) ??
     initialStages ??
     [];
+
+  const toggleStage = (stageId: string, on: boolean) => {
+    setCustomStages((prev) => {
+      const base = prev ?? [...stagesPreview];
+      const next = on ? [...new Set([...base, stageId])] : base.filter((x) => x !== stageId);
+      // Keep canonical stage order regardless of click order.
+      return ALL_STAGES_UI.map((x) => x.id).filter((id) => next.includes(id));
+    });
+  };
+
+  const handleSaveProfile = async () => {
+    if (!customStages || customStages.length === 0 || !saveName.trim()) return;
+    setSavingProfile(true);
+    try {
+      const created = await api.createScanProfile(profileId, projectId, saveName.trim(), {
+        label: saveName.trim(),
+        stages: customStages,
+        concurrency: 10,
+        rate_limit_per_sec: 8,
+        timeout_secs: 20,
+        request_budget: 5000,
+      });
+      toast.success(`Custom profile "${saveName.trim()}" saved`);
+      setSaveName("");
+      setProfiles((prev) => [...prev, created]);
+      setProfileKey(created.name);
+      setCustomStages(null);
+    } catch (e) {
+      toast.error("Could not save profile", toApiError(e).message);
+    } finally {
+      setSavingProfile(false);
+    }
+  };
 
   const handleStart = async () => {
     setBusy(true);
@@ -136,12 +185,15 @@ export function StartScanDialog({
         profileId,
         projectId,
         scanProfile: profileKey,
-        stages: initialStages ?? null,
+        stages: customStages ?? initialStages ?? null,
         confirmed,
         credentialId: credentialId === "__none__" ? null : credentialId,
       });
-      const scanId = String(result.scanId ?? "");
-      const correlationId = String(result.correlationId ?? "");
+      const scanId = String(result.scanId ?? result.scan_id ?? "");
+      const correlationId = String(result.correlationId ?? result.correlation_id ?? "");
+      if (!scanId) {
+        throw new Error("Scan started but the server did not return a scan id; refresh the scan list.");
+      }
       setRunning({ scanId, correlationId, events: [], done: false });
       onStarted?.(scanId);
       toast.success("Scan started", "Progress streams live below; you can close this dialog and keep working.");
@@ -154,12 +206,17 @@ export function StartScanDialog({
     }
   };
 
+  const [cancelling, setCancelling] = useState(false);
   const handleCancel = async () => {
-    if (!running) return;
+    if (!running || !running.scanId || cancelling) return;
+    setCancelling(true);
     try {
       await api.cancelScan(profileId, running.scanId);
       toast.success("Cancellation requested", "Queued work stops and child processes are terminated.");
+      // Status flips to terminal via progress events above; reset shortly after.
+      window.setTimeout(() => setCancelling(false), 4000);
     } catch (e) {
+      setCancelling(false);
       toast.error("Could not cancel scan", toApiError(e).message);
     }
   };
@@ -228,7 +285,7 @@ export function StartScanDialog({
           <div className="grid gap-3 sm:grid-cols-2">
             <div className="space-y-2">
               <Label htmlFor="scan-profile">Scan profile</Label>
-              <Select value={profileKey} onValueChange={setProfileKey}>
+              <Select value={profileKey} onValueChange={(v) => { setProfileKey(v); setCustomStages(null); }}>
                 <SelectTrigger id="scan-profile" aria-label="Scan profile">
                   <SelectValue placeholder="Select profile" />
                 </SelectTrigger>
@@ -241,15 +298,72 @@ export function StartScanDialog({
                   ))}
                 </SelectContent>
               </Select>
-              {stagesPreview.length > 0 ? (
-                <div className="flex flex-wrap gap-1">
-                  {stagesPreview.map((s) => (
-                    <Badge key={s} variant="outline" className="font-mono text-[10px]">
-                      {s}
-                    </Badge>
-                  ))}
+              {/* Custom assessment: toggle stages to override the profile */}
+              <div className="space-y-1.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-medium text-muted-foreground">
+                    Stages {customStages !== null ? <Badge variant="warning" className="ml-1">custom</Badge> : "(profile defaults)"}
+                  </span>
+                  {customStages !== null ? (
+                    <button
+                      type="button"
+                      className="text-xs text-primary hover:underline"
+                      onClick={() => setCustomStages(null)}
+                    >
+                      Reset to profile
+                    </button>
+                  ) : null}
                 </div>
-              ) : null}
+                <div className="grid grid-cols-1 gap-1 sm:grid-cols-2" role="group" aria-label="Assessment stages">
+                  {ALL_STAGES_UI.map((st) => {
+                    const activeSource = customStages ?? stagesPreview;
+                    const checked = activeSource.includes(st.id);
+                    return (
+                      <label
+                        key={st.id}
+                        className="flex cursor-pointer items-start gap-2 rounded-md border px-2.5 py-1.5 text-xs hover:bg-accent"
+                        title={st.hint}
+                      >
+                        <Checkbox
+                          checked={checked}
+                          onCheckedChange={(v) => toggleStage(st.id, v === true)}
+                          aria-label={`${st.label} stage`}
+                          className="mt-0.5"
+                        />
+                        <span>
+                          <span className="font-medium">{st.label}</span>
+                          <span className="block text-[11px] text-muted-foreground">{st.hint}</span>
+                        </span>
+                      </label>
+                    );
+                  })}
+                </div>
+                {customStages !== null ? (
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    <Input
+                      value={saveName}
+                      onChange={(e) => setSaveName(e.target.value)}
+                      placeholder="Save as custom profile…"
+                      aria-label="Custom profile name"
+                      className="h-8 max-w-52 text-xs"
+                      maxLength={120}
+                    />
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      disabled={savingProfile || !saveName.trim() || customStages.length === 0}
+                      onClick={() => void handleSaveProfile()}
+                    >
+                      {savingProfile ? <Loader2 className="h-3 w-3 animate-spin" aria-hidden /> : null}
+                      Save profile
+                    </Button>
+                    <span className="text-[11px] text-muted-foreground">
+                      {customStages.length} stage(s) selected
+                    </span>
+                  </div>
+                ) : null}
+              </div>
             </div>
 
             <div className="space-y-2">
@@ -296,7 +410,11 @@ export function StartScanDialog({
                     {running.correlationId.slice(0, 8)}…
                   </span>
                 </h3>
-                {!running.done ? (
+                {cancelling && !running.done ? (
+                  <span className="flex items-center gap-1.5 text-xs text-muted-foreground" role="status">
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden /> Cancelling…
+                  </span>
+                ) : !running.done ? (
                   <Button type="button" variant="destructive" size="sm" onClick={() => void handleCancel()}>
                     <Square className="h-3.5 w-3.5" /> Cancel scan
                   </Button>

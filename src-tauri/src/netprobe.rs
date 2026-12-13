@@ -262,6 +262,10 @@ pub struct DnsResult {
     pub soa: Option<String>,
 }
 
+pub fn shared_resolver() -> AppResult<TokioResolver> {
+    resolver()
+}
+
 fn resolver() -> AppResult<TokioResolver> {
     // Prefer the operating-system resolver configuration; fall back to
     // Cloudflare public resolvers when unavailable.
@@ -299,6 +303,16 @@ fn resolver() -> AppResult<TokioResolver> {
 /// here we return whatever collected.
 pub async fn resolve_host(hostname: &str) -> AppResult<DnsResult> {
     let resolver = resolver()?;
+    resolve_host_with(&resolver, hostname).await
+}
+
+/// Resolve using a caller-owned resolver (reuse across hosts in bulk runs —
+/// creating one resolver per host was a major source of scan slowness).
+pub async fn resolve_host_with(
+    resolver: &hickory_resolver::TokioResolver,
+    hostname: &str,
+) -> AppResult<DnsResult> {
+    let resolver = resolver.clone();
     let mut out = DnsResult {
         hostname: hostname.to_string(),
         a: Vec::new(),

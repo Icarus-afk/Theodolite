@@ -53,6 +53,12 @@ export function ScanLogTail({
   const stickRef = useRef(true);
 
   useEffect(() => {
+    if (!scanId) {
+      setLogs([]);
+      setLoading(false);
+      setError(null);
+      return;
+    }
     let cancelled = false;
     (async () => {
       setLoading(true);
@@ -74,7 +80,7 @@ export function ScanLogTail({
   }, [profileId, scanId]);
 
   useEffect(() => {
-    if (!live) return;
+    if (!live || !scanId) return;
     let unlisten: (() => void) | undefined;
     let mounted = true;
     (async () => {
@@ -153,7 +159,7 @@ export function ScanLogTail({
         ) : error ? (
           <p className="text-red-400" role="alert">{error}</p>
         ) : logs.length === 0 ? (
-          <p className="text-[#8B949E]">No log lines yet — stage output appears here as targets are processed.</p>
+          <p className="text-[#8B949E]">No log lines for this scan. Scans that ran before live logging was added have no persisted log — start a new scan to see streaming output here.</p>
         ) : (
           <ul className="space-y-0.5">
             {logs.map((log, i) => (

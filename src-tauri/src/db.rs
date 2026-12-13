@@ -103,7 +103,8 @@ fn dirs_data_dir() -> Option<PathBuf> {
                 return Some(PathBuf::from(xdg).join("app.theodolite.desktop"));
             }
         }
-        std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share/app.theodolite.desktop"))
+        std::env::var_os("HOME")
+            .map(|h| PathBuf::from(h).join(".local/share/app.theodolite.desktop"))
     }
     #[cfg(target_os = "macos")]
     {

@@ -449,6 +449,7 @@ async fn run_stage(
 ) -> AppResult<StageOutcome> {
     let rules = &req.scope_rules;
     let extra = &req.extra_secrets;
+    let profile_concurrency = cfg_u64(&req.profile_config, "concurrency", 10).clamp(1, 64);
 
     match stage {
         "subdomain_passive" => {
@@ -516,7 +517,11 @@ async fn run_stage(
         }
         "dns_resolve" => {
             let hosts = inventory_hosts.clone();
-            let out = builtins::run_dns(&json!({ "hosts": hosts })).await;
+            let out = builtins::run_dns_cancel(
+                &json!({ "hosts": hosts, "concurrency": profile_concurrency }),
+                Some(cancel),
+            )
+            .await;
             let mut count = 0usize;
             for o in &out.observations {
                 persist_observation(pool, req, o).await?;
@@ -594,12 +599,16 @@ async fn run_stage(
                     notes.push(format!(
                         "httpx unavailable ({e}); falling back to built-in prober"
                     ));
-                    let out = builtins::run_http_probe(&json!({
-                        "urls": urls,
-                        "scope_rules": req.scope_snapshot,
-                        "timeout_secs": timeout_secs,
-                        "extra_secrets": extra,
-                    }))
+                    let out = builtins::run_http_probe_cancel(
+                        &json!({
+                            "urls": urls,
+                            "scope_rules": req.scope_snapshot,
+                            "timeout_secs": timeout_secs,
+                            "extra_secrets": extra,
+                            "concurrency": profile_concurrency,
+                        }),
+                        Some(cancel),
+                    )
                     .await;
                     for o in &out.observations {
                         persist_observation(pool, req, o).await?;
@@ -683,10 +692,14 @@ async fn run_stage(
                     }
                 }
             }
-            let out = builtins::run_tls(&json!({
-                "targets": targets,
-                "scope_rules": req.scope_snapshot,
-            }))
+            let out = builtins::run_tls_cancel(
+                &json!({
+                    "targets": targets,
+                    "scope_rules": req.scope_snapshot,
+                    "concurrency": profile_concurrency,
+                }),
+                Some(cancel),
+            )
             .await;
             let mut observations = 0usize;
             let mut findings = 0usize;
@@ -1205,8 +1218,8 @@ pub async fn start_scan(
     });
 
     Ok(json!({
-        "scan_id": scan.id,
-        "correlation_id": scan.correlation_id,
+        "scanId": scan.id,
+        "correlationId": scan.correlation_id,
         "status": scan.status,
     }))
 }
@@ -1232,7 +1245,7 @@ pub async fn cancel_scan(
         json!({ "was_running": was_running, "previous_status": scan.status }),
     )
     .await;
-    Ok(json!({ "scan_id": scan_id, "was_running": was_running }))
+    Ok(json!({ "scanId": scan_id, "wasRunning": was_running }))
 }
 
 /// Global stop: cancel every running scan known to the registry.

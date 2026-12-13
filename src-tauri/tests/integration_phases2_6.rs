@@ -7,6 +7,8 @@
 
 use std::sync::Arc;
 
+use serde_json::json;
+use sqlx::SqlitePool;
 use theodolite_lib::assets_svc::{self, UpsertInput};
 use theodolite_lib::db;
 use theodolite_lib::findings_svc;
@@ -16,8 +18,6 @@ use theodolite_lib::reports_svc;
 use theodolite_lib::scans_svc;
 use theodolite_lib::scope::{evaluate, RuleEffect, ScopeKind, ScopeVerdict};
 use theodolite_lib::services;
-use serde_json::json;
-use sqlx::SqlitePool;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -880,9 +880,10 @@ async fn live_verified_install_downloads_and_probes() {
         spec.sha256
     );
 
-    let installed = theodolite_lib::tools_svc::install_tool_verified(&pool, &profile, "dnsx", &spec)
-        .await
-        .expect("verified install should succeed end-to-end");
+    let installed =
+        theodolite_lib::tools_svc::install_tool_verified(&pool, &profile, "dnsx", &spec)
+            .await
+            .expect("verified install should succeed end-to-end");
     assert_eq!(installed.status, "installed");
     assert_eq!(installed.source.as_deref(), Some("managed"));
     let bin = installed.binary_path.clone().expect("binary path recorded");
@@ -988,7 +989,9 @@ async fn auth_password_lock_unlock_and_avatar_flow() {
         .unwrap());
 
     // Lock, require_unlocked must refuse, wrong password stays locked.
-    theodolite_lib::auth_svc::lock(&pool, &profile).await.unwrap();
+    theodolite_lib::auth_svc::lock(&pool, &profile)
+        .await
+        .unwrap();
     assert!(!theodolite_lib::auth_svc::is_unlocked(&pool, &profile)
         .await
         .unwrap());

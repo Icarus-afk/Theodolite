@@ -1,11 +1,12 @@
-import { useMemo, useState } from "react";
-import { Play, Radar, Square } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
+import { Loader2, Play, Radar, Square } from "lucide-react";
 
 import { useApp } from "@/context/AppContext";
 import { useToast } from "@/context/ToastContext";
 import { useAsync } from "@/lib/hooks";
 import * as api from "@/lib/api/client";
-import type { Scan, ScanStage } from "@/lib/api/types";
+import type { Scan, ScanProgressEvent, ScanStage } from "@/lib/api/types";
 import { toApiError } from "@/lib/api/types";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -61,6 +62,49 @@ export function DiscoveryPage() {
   );
 
   const scans = data?.[0] ?? [];
+  const refetchRef = useRef(refetch);
+  refetchRef.current = refetch;
+
+  // Silent live refresh (no visible strip — the log tail is the display):
+  // refetch on terminal progress events + 5s poll while anything runs.
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    let mounted = true;
+    (async () => {
+      try {
+        const fn = await listen<ScanProgressEvent>("scan-progress", (event) => {
+          if (!mounted) return;
+          if (event.payload.stageKey === "scan" || event.payload.status === "log") {
+            void refetchRef.current();
+          }
+        });
+        unlisten = fn;
+      } catch {
+        /* non-Tauri preview: polling below still applies */
+      }
+    })();
+    return () => {
+      mounted = false;
+      unlisten?.();
+    };
+  }, []);
+
+  const hasActiveScan = scans.some((sc) =>
+    ["running", "queued", "cancelling", "awaiting_confirmation"].includes(sc.status),
+  );
+  useEffect(() => {
+    if (!hasActiveScan) return;
+    const id = window.setInterval(() => void refetchRef.current(), 4000);
+    return () => window.clearInterval(id);
+  }, [hasActiveScan]);
+
+  // Tick every second so elapsed times on running scans feel alive.
+  const [, setTick] = useState(0);
+  useEffect(() => {
+    if (!hasActiveScan) return;
+    const id = window.setInterval(() => setTick((t) => t + 1), 1000);
+    return () => window.clearInterval(id);
+  }, [hasActiveScan]);
 
   const toggleStages = async (scan: Scan) => {
     if (!profileId) return;
@@ -167,9 +211,16 @@ export function DiscoveryPage() {
                   <Badge variant="outline">scope r{scan.scopeRevision}</Badge>
                 ) : null}
                 <span className="ml-auto text-xs text-muted-foreground">
-                  {formatDateTime(scan.startedAt ?? scan.createdAt)} · {relativeTime(scan.createdAt)}
+                  {formatDateTime(scan.startedAt ?? scan.createdAt)}
+                  {isActive(scan.status) && scan.startedAt
+                    ? <> · running {elapsedLabel(scan.startedAt)} </>
+                    : <> · {relativeTime(scan.createdAt)} </>}
                 </span>
-                {isActive(scan.status) ? (
+                {scan.status === "cancelling" ? (
+                  <span className="flex items-center gap-1.5 text-xs text-muted-foreground" role="status">
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden /> Cancelling…
+                  </span>
+                ) : ["running", "queued", "awaiting_confirmation"].includes(scan.status) ? (
                   <Button variant="destructive" size="sm" onClick={() => void handleCancel(scan.id)}>
                     <Square className="h-3.5 w-3.5" /> Cancel
                   </Button>
@@ -211,9 +262,11 @@ export function DiscoveryPage() {
                               </Badge>
                             </TableCell>
                             <TableCell className="text-xs text-muted-foreground">
-                              {stage.errorDetails
-                                ? <span className="text-destructive">{stage.errorDetails}</span>
-                                : JSON.stringify(stage.details)}
+                              {stage.errorDetails ? (
+                                <span className="text-destructive">{stage.errorDetails}</span>
+                              ) : (
+                                <StageDetailSummary details={stage.details} />
+                              )}
                             </TableCell>
                           </TableRow>
                         ))}
@@ -245,5 +298,36 @@ export function DiscoveryPage() {
         />
       ) : null}
     </div>
+  );
+}
+
+
+function elapsedLabel(startedIso: string): string {
+  const secs = Math.max(0, Math.floor((Date.now() - new Date(startedIso).getTime()) / 1000));
+  if (secs < 60) return `${secs}s`;
+  const mins = Math.floor(secs / 60);
+  return `${mins}m ${secs % 60}s`;
+}
+
+function StageDetailSummary({ details }: { details: Record<string, unknown> }) {
+  const obs = typeof details.observations === "number" ? details.observations : null;
+  const finds = typeof details.findings === "number" ? details.findings : null;
+  const notes = Array.isArray(details.notes)
+    ? (details.notes as unknown[]).filter((n): n is string => typeof n === "string")
+    : [];
+  if (obs === null && notes.length === 0) {
+    return <span className="text-muted-foreground">—</span>;
+  }
+  return (
+    <span>
+      {obs !== null ? <>{obs} observation(s)</> : null}
+      {finds !== null ? <> · {finds} finding(s)</> : null}
+      {notes.length > 0 ? (
+        <span className="mt-0.5 block text-[11px]">
+          {notes.slice(0, 3).join(" · ")}
+          {notes.length > 3 ? ` (+${notes.length - 3} more in log)` : ""}
+        </span>
+      ) : null}
+    </span>
   );
 }

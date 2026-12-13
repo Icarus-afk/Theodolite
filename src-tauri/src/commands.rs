@@ -503,7 +503,8 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Syn
         get_scan_logs_cmd,
         get_scheduler_status_cmd,
         install_scheduler_cmd,
-        remove_scheduler_cmd
+        remove_scheduler_cmd,
+        get_nvd_key_status_cmd
     ]
 }
 
@@ -1629,4 +1630,40 @@ pub async fn install_scheduler_cmd(
 #[tauri::command]
 pub async fn remove_scheduler_cmd(state: State<'_, AppState>, profile_id: String) -> CmdResult<()> {
     map_err(crate::scheduler_svc::remove_scheduler(&state.db.pool, &profile_id).await)
+}
+
+#[tauri::command]
+pub async fn get_nvd_key_status_cmd(
+    state: State<'_, AppState>,
+    profile_id: String,
+) -> CmdResult<serde_json::Value> {
+    crate::services::get_profile(&state.db.pool, &profile_id)
+        .await
+        .map_err(|e| e.to_api_error())?;
+    let saved = crate::services::get_setting(&state.db.pool, "nvd_api_key")
+        .await
+        .ok()
+        .flatten()
+        .and_then(|v| v.as_str().map(|s| s.to_string()))
+        .filter(|k| !k.trim().is_empty());
+    let from_env = std::env::var("NVD_API_KEY")
+        .ok()
+        .filter(|k| !k.trim().is_empty());
+    let mask = |k: &str| -> String {
+        let t = k.trim();
+        if t.len() <= 8 {
+            "••••".to_string()
+        } else {
+            format!("{}••••{}", &t[..4], &t[t.len() - 4..])
+        }
+    };
+    Ok(match (saved, from_env) {
+        (Some(k), _) => {
+            serde_json::json!({ "saved": true, "source": "settings", "masked": mask(&k) })
+        }
+        (None, Some(k)) => {
+            serde_json::json!({ "saved": true, "source": "environment", "masked": mask(&k) })
+        }
+        _ => serde_json::json!({ "saved": false, "source": "none", "masked": null }),
+    })
 }
