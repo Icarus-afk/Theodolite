@@ -35,6 +35,9 @@ interface AppState {
   /** Workspace switcher selection ("__all__" = all workspaces). Persisted locally. */
   activeWorkspaceId: string;
   setActiveWorkspaceId: (id: string) => void;
+  /** Unacknowledged notifications for the active profile (sidebar badge). */
+  unreadNotifications: number;
+  refreshNotificationCount: () => Promise<void>;
   /** True when the active profile has a password and is locked. */
   locked: boolean;
   unlockWithPassword: (password: string) => Promise<boolean>;
@@ -71,8 +74,32 @@ export function AppProvider({ children }: { children: ReactNode }) {
     }
   });
   const [error, setError] = useState<string | null>(null);
+  const [unreadNotifications, setUnreadNotifications] = useState(0);
 
   const clearError = useCallback(() => setError(null), []);
+
+  const refreshNotificationCount = useCallback(async () => {
+    if (!activeProfileId) {
+      setUnreadNotifications(0);
+      return;
+    }
+    try {
+      setUnreadNotifications(await api.notificationCount(activeProfileId));
+    } catch {
+      /* badge is best-effort */
+    }
+  }, [activeProfileId]);
+
+  // Keep the unread badge fresh (scan completions, monitoring events).
+  useEffect(() => {
+    if (!activeProfileId || locked) {
+      setUnreadNotifications(0);
+      return;
+    }
+    void refreshNotificationCount();
+    const id = window.setInterval(() => void refreshNotificationCount(), 30000);
+    return () => window.clearInterval(id);
+  }, [activeProfileId, locked, refreshNotificationCount]);
 
   // ----------------------------------------------------------n initial load
   useEffect(() => {
@@ -280,6 +307,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
       switchProfile,
       activeWorkspaceId,
       setActiveWorkspaceId,
+      unreadNotifications,
+      refreshNotificationCount,
       locked,
       unlockWithPassword,
       lockNow,
@@ -306,6 +335,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
       switchProfile,
       activeWorkspaceId,
       setActiveWorkspaceId,
+      unreadNotifications,
+      refreshNotificationCount,
       locked,
       unlockWithPassword,
       lockNow,

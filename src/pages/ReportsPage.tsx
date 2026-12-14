@@ -127,7 +127,11 @@ export function ReportsPage() {
                 <p className="mt-0.5 text-xs text-muted-foreground">
                   Generated {formatDateTime(report.createdAt)}
                   {report.scanId ? <> · scan {report.scanId.slice(0, 8)}…</> : null}
-                  {report.artifactPath ? <> · exported to <span className="font-mono">{report.artifactPath}</span></> : null}
+                  {report.artifactPath ? (
+                    <> · artifact <span className="font-mono">{report.artifactPath}</span></>
+                  ) : (
+                    <> · no exported file yet (use Export)</>
+                  )}
                 </p>
               </div>
               <div className="flex gap-2">

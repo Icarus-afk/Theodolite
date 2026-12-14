@@ -3,7 +3,7 @@ import { BellRing, Check, Loader2, Pause, Play, Plus, Trash2 } from "lucide-reac
 
 import { useApp } from "@/context/AppContext";
 import { useToast } from "@/context/ToastContext";
-import { useAsync } from "@/lib/hooks";
+import { useAsync, useScanLiveRefresh } from "@/lib/hooks";
 import * as api from "@/lib/api/client";
 import { toApiError } from "@/lib/api/types";
 import { Button } from "@/components/ui/button";
@@ -76,6 +76,15 @@ export function MonitoringPage() {
     [profileId],
   );
 
+  useScanLiveRefresh(async () => {
+    await Promise.all([
+      rulesReq.refetch(),
+      eventsReq.refetch(),
+      notifReq.refetch(),
+    ]);
+    await app.refreshNotificationCount();
+  }, false);
+
   const rules = rulesReq.data ?? [];
   const events = eventsReq.data ?? [];
   const notifications = notifReq.data ?? [];
@@ -118,6 +127,7 @@ export function MonitoringPage() {
     try {
       await api.acknowledgeMonitoringEvent(profileId, eventId);
       await eventsReq.refetch();
+      await Promise.all([notifReq.refetch(), app.refreshNotificationCount()]);
     } catch (e) {
       toast.error("Could not acknowledge", toApiError(e).message);
     }
@@ -128,6 +138,7 @@ export function MonitoringPage() {
     try {
       await api.acknowledgeNotification(profileId, id);
       await notifReq.refetch();
+      await app.refreshNotificationCount();
     } catch (e) {
       toast.error("Could not acknowledge", toApiError(e).message);
     }

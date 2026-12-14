@@ -274,7 +274,16 @@ pub async fn list_assets(
         where_clause.push_str(" AND a.status = ?");
     }
     let q = query.trim();
-    if !q.is_empty() {
+    let fts = if q.is_empty() {
+        None
+    } else {
+        crate::search_svc::match_expr(q)
+    };
+    let use_fts = fts.is_some();
+    if use_fts {
+        where_clause
+            .push_str(" AND a.rowid IN (SELECT rowid FROM assets_fts WHERE assets_fts MATCH ?)");
+    } else if !q.is_empty() {
         where_clause.push_str(
             " AND (lower(a.canonical_value) LIKE lower(?) OR lower(COALESCE(a.display_name,'')) LIKE lower(?))",
         );
@@ -290,14 +299,19 @@ pub async fn list_assets(
     if let Some(s) = status {
         cq = cq.bind(s);
     }
-    if !q.is_empty() {
+    if use_fts {
+        cq = cq.bind(fts.as_deref().unwrap_or(""));
+    } else if !q.is_empty() {
         cq = cq.bind(&like).bind(&like);
     }
     let total = cq.fetch_one(pool).await?;
 
-    let sql = format!(
-        "SELECT a.* FROM assets a {where_clause} ORDER BY a.last_seen_at DESC, a.canonical_value ASC LIMIT ? OFFSET ?"
-    );
+    let order = if use_fts {
+        "(SELECT bm25(assets_fts) FROM assets_fts WHERE assets_fts.rowid = a.rowid) ASC, a.last_seen_at DESC, a.canonical_value ASC"
+    } else {
+        "a.last_seen_at DESC, a.canonical_value ASC"
+    };
+    let sql = format!("SELECT a.* FROM assets a {where_clause} ORDER BY {order} LIMIT ? OFFSET ?");
     let mut query_builder = sqlx::query(sqlx::AssertSqlSafe(sql.clone())).bind(project_id);
     if let Some(t) = asset_type {
         query_builder = query_builder.bind(t);
@@ -305,7 +319,9 @@ pub async fn list_assets(
     if let Some(s) = status {
         query_builder = query_builder.bind(s);
     }
-    if !q.is_empty() {
+    if use_fts {
+        query_builder = query_builder.bind(fts.as_deref().unwrap_or(""));
+    } else if !q.is_empty() {
         query_builder = query_builder.bind(&like).bind(&like);
     }
     let rows = query_builder

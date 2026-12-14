@@ -4,7 +4,7 @@ import { AlertTriangle, FolderKanban, Globe, Plus, Radar, ShieldAlert, Users, Wr
 
 import { useApp } from "@/context/AppContext";
 import { useToast } from "@/context/ToastContext";
-import { useAsync } from "@/lib/hooks";
+import { useAsync, useScanLiveRefresh } from "@/lib/hooks";
 import * as api from "@/lib/api/client";
 import { toApiError } from "@/lib/api/types";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -49,6 +49,8 @@ export function OverviewPage() {
     },
     [profileId, selectedProjectId],
   );
+
+  useScanLiveRefresh(() => refetch(), false);
 
   const counts = data?.counts;
 
@@ -318,8 +320,7 @@ export function OverviewPage() {
             onOpenChange={setWorkspaceOpen}
             profileId={profileId}
             onCreated={(ws) => {
-              void app.refreshWorkspacesAndProjects();
-              toast.success(`Workspace "${ws.name}" created`);
+              toast.success(`Workspace "${ws.name}" created`, "Switched into it — add a project next.");
             }}
           />
           <CreateProjectDialog

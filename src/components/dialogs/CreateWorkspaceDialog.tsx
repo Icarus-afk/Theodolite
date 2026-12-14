@@ -1,5 +1,7 @@
 import { useState, type FormEvent } from "react";
 
+import { useApp } from "@/context/AppContext";
+
 import {
   Dialog,
   DialogContent,
@@ -25,6 +27,7 @@ export function CreateWorkspaceDialog({
   profileId: string;
   onCreated: (workspace: Workspace) => void;
 }) {
+  const app = useApp();
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
   const [busy, setBusy] = useState(false);
@@ -40,6 +43,9 @@ export function CreateWorkspaceDialog({
         name,
         description.trim() || null,
       );
+      // Creating a workspace switches into it immediately.
+      app.setActiveWorkspaceId(created.id);
+      await app.refreshWorkspacesAndProjects();
       onCreated(created);
       setName("");
       setDescription("");

@@ -85,6 +85,14 @@ export function ProjectDetailPage() {
     [profileId, projectId],
   );
 
+  const overviewReq = useAsync(
+    async () => {
+      if (!profileId || !projectId) return null;
+      return api.getOverview(profileId, projectId);
+    },
+    [profileId, projectId],
+  );
+
   const [preview, setPreview] = useState<ScopePreview | null>(null);
 
   const refreshAll = async () => {
@@ -456,27 +464,52 @@ export function ProjectDetailPage() {
           </div>
 
           <div className="grid gap-4 sm:grid-cols-2">
-            <UpcomingCard
+            <ProjectStatCard
               title="Assets"
-              phase="Phase 2"
-              body="Discovered domains, hosts, IPs, services, and certificates for this project will be inventoried here with full observation history."
+              value={overviewReq.data?.counts.assetCount}
+              loading={overviewReq.loading}
+              body="Discovered domains, hosts, IPs, services, and certificates with full observation history."
+              href="/assets"
+              linkLabel="Open asset inventory"
             />
-            <UpcomingCard
+            <ProjectStatCard
               title="Scans"
-              phase="Phase 2+"
-              body="Discovery workflows and assessments will run only inside this project's scope, with progress, cancellation, and partial results preserved."
+              value={overviewReq.data?.counts.scanCount}
+              loading={overviewReq.loading}
+              body="Discovery and assessment runs, scope-pinned with progress, cancellation, and partial results preserved."
+              href="/discovery"
+              linkLabel="Open Discovery"
             />
-            <UpcomingCard
+            <ProjectStatCard
               title="Findings"
-              phase="Phase 3–4"
-              body="Normalized, deduplicated findings with evidence and verification status. Scanner output is never auto-confirmed."
+              value={overviewReq.data?.counts.findingsTotal}
+              loading={overviewReq.loading}
+              body="Normalized, deduplicated findings with evidence. Scanner output is never auto-confirmed."
+              href="/vulnerabilities"
+              linkLabel="Open Vulnerabilities"
             />
-            <UpcomingCard
-              title="Reports"
-              phase="Phase 5"
-              body="Executive and technical reports (Markdown/HTML) pinned to a scope and profile snapshot."
+            <ProjectStatCard
+              title="Failed scans"
+              value={overviewReq.data?.counts.failedScanCount}
+              loading={overviewReq.loading}
+              body="Runs that failed or completed with errors. Partial results from earlier stages are preserved."
+              href="/discovery"
+              linkLabel="Review scans"
             />
           </div>
+          {overviewReq.data && overviewReq.data.recentScans.length > 0 ? (
+            <div className="rounded-lg border bg-card px-4 py-3">
+              <h3 className="mb-2 text-sm font-semibold">Recent scans for this project</h3>
+              <ul className="space-y-1.5 text-sm">
+                {overviewReq.data.recentScans.slice(0, 5).map((s) => (
+                  <li key={s.id} className="flex items-center justify-between gap-3">
+                    <span className="text-muted-foreground">{formatDateTime(s.startedAt ?? s.createdAt)}</span>
+                    <Badge variant="secondary">{s.status.replace(/_/g, " ")}</Badge>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ) : null}
         </TabsContent>
 
         <TabsContent value="history" className="mt-4">
@@ -582,22 +615,33 @@ export function ProjectDetailPage() {
   );
 }
 
-function UpcomingCard({
+function ProjectStatCard({
   title,
-  phase,
+  value,
+  loading,
   body,
+  href,
+  linkLabel,
 }: {
   title: string;
-  phase: string;
+  value: number | undefined;
+  loading: boolean;
   body: string;
+  href: string;
+  linkLabel: string;
 }) {
   return (
-    <div className="rounded-lg border border-dashed bg-muted/30 p-4">
+    <div className="rounded-lg border bg-card p-4">
       <div className="flex items-center justify-between gap-2">
         <h3 className="text-sm font-semibold">{title}</h3>
-        <Badge variant="outline">{phase}</Badge>
+        <span className="text-2xl font-semibold tracking-tight">
+          {loading && value === undefined ? "—" : (value ?? 0)}
+        </span>
       </div>
       <p className="mt-1.5 text-sm text-muted-foreground">{body}</p>
+      <Link to={href} className="mt-2 inline-block text-sm font-medium text-primary hover:underline">
+        {linkLabel}
+      </Link>
     </div>
   );
 }

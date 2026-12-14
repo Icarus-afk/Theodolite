@@ -400,7 +400,7 @@ pub async fn global_search(
     profile_id: String,
     query: String,
 ) -> CmdResult<Vec<SearchResultItem>> {
-    map_err(services::global_search(&state.db.pool, &profile_id, &query).await)
+    map_err(crate::search_svc::global_search(&state.db.pool, &profile_id, &query).await)
 }
 
 #[tauri::command]

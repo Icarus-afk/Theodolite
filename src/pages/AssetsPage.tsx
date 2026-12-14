@@ -1,8 +1,9 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+import { useSearchParams } from "react-router-dom";
 import { Globe, Search } from "lucide-react";
 
 import { useApp } from "@/context/AppContext";
-import { useAsync, useDebouncedValue } from "@/lib/hooks";
+import { useAsync, useDebouncedValue, useScanLiveRefresh } from "@/lib/hooks";
 import * as api from "@/lib/api/client";
 import type { Asset, AssetDetail } from "@/lib/api/types";
 import { Button } from "@/components/ui/button";
@@ -54,6 +55,23 @@ const ASSET_TYPES = [
 
 const PAGE_SIZE = 50;
 
+const ASSET_TYPE_LABELS: Record<string, string> = {
+  domain: "Domain",
+  hostname: "Hostname",
+  ip_address: "IP address",
+  web_application: "Web application",
+  url: "URL",
+  api_endpoint: "API endpoint",
+  service: "Service",
+  certificate: "Certificate",
+  repository: "Repository",
+  container_image: "Container image",
+};
+
+function assetTypeLabel(t: string): string {
+  return ASSET_TYPE_LABELS[t] ?? t.replace(/_/g, " ");
+}
+
 export function AssetsPage() {
   const app = useApp();
   const profileId = app.activeProfile?.id;
@@ -61,7 +79,8 @@ export function AssetsPage() {
     () => app.projects.filter((p) => p.status === "active"),
     [app.projects],
   );
-  const [projectId, setProjectId] = useState("");
+  const [searchParams] = useSearchParams();
+  const [projectId, setProjectId] = useState(() => searchParams.get("project") ?? "");
   const [typeFilter, setTypeFilter] = useState<string>("__all__");
   const [statusFilter, setStatusFilter] = useState<string>("__all__");
   const [query, setQuery] = useState("");
@@ -87,9 +106,20 @@ export function AssetsPage() {
     [profileId, effectiveProjectId, typeFilter, statusFilter, debouncedQuery, page],
   );
 
+  useScanLiveRefresh(() => refetch(), false);
+
   const assets = data?.[0] ?? [];
   const total = data?.[1] ?? 0;
   const pageCount = Math.max(1, Math.ceil(total / PAGE_SIZE));
+
+  // Deep link: ?asset=<id> opens the detail dialog once assets load.
+  const deepLinkAsset = searchParams.get("asset");
+  useEffect(() => {
+    if (!deepLinkAsset || selected || detailLoading) return;
+    const target = assets.find((a) => a.id === deepLinkAsset);
+    if (target) void openDetail(target);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [deepLinkAsset, assets.map((a) => a.id).join(",")]);
 
   const openDetail = async (asset: Asset) => {
     if (!profileId) return;
@@ -223,7 +253,7 @@ export function AssetsPage() {
                           ) : null}
                         </TableCell>
                         <TableCell>
-                          <Badge variant="secondary">{asset.assetType.replace(/_/g, " ")}</Badge>
+                          <Badge variant="secondary">{assetTypeLabel(asset.assetType)}</Badge>
                         </TableCell>
                         <TableCell>
                           <Badge
@@ -285,7 +315,7 @@ export function AssetsPage() {
             </DialogTitle>
             <DialogDescription>
               {selected
-                ? `${selected.asset.assetType.replace(/_/g, " ")} · first seen ${relativeTime(selected.asset.firstSeenAt)} · last seen ${relativeTime(selected.asset.lastSeenAt)}`
+                ? `${assetTypeLabel(selected.asset.assetType)} · first seen ${relativeTime(selected.asset.firstSeenAt)} · last seen ${relativeTime(selected.asset.lastSeenAt)}`
                 : "Loading…"}
             </DialogDescription>
           </DialogHeader>
@@ -324,7 +354,7 @@ function AssetDetailView({
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap gap-2">
-        <Badge variant="secondary">{asset.assetType.replace(/_/g, " ")}</Badge>
+        <Badge variant="secondary">{assetTypeLabel(asset.assetType)}</Badge>
         <Badge variant={asset.status === "active" ? "success" : "outline"}>{asset.status}</Badge>
         {asset.discoverySource ? <Badge variant="outline">{asset.discoverySource}</Badge> : null}
       </div>
@@ -387,7 +417,7 @@ function AssetDetailView({
                   >
                     <Badge variant="outline">{edge?.relation ?? "related"}</Badge>
                     <span className="font-medium">{rel.canonicalValue}</span>
-                    <span className="text-xs text-muted-foreground">{rel.assetType.replace(/_/g, " ")}</span>
+                    <span className="text-xs text-muted-foreground">{assetTypeLabel(rel.assetType)}</span>
                   </button>
                 </li>
               );

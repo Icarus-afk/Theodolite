@@ -1,10 +1,9 @@
 import { useMemo, useState } from "react";
-import { Link } from "react-router-dom";
 import { ExternalLink, KeyRound, Loader2, Radar, ShieldAlert } from "lucide-react";
 
 import { useApp } from "@/context/AppContext";
 import { useToast } from "@/context/ToastContext";
-import { useAsync } from "@/lib/hooks";
+import { useAsync, useScanLiveRefresh } from "@/lib/hooks";
 import * as api from "@/lib/api/client";
 import type { CveLookupResult, Finding } from "@/lib/api/types";
 import type { NvdKeyStatus } from "@/lib/api/client";
@@ -26,6 +25,7 @@ import { ProjectPicker } from "@/components/patterns/ProjectPicker";
 import { EmptyState, ErrorState, LoadingState } from "@/components/patterns/states";
 import { SeverityBadge } from "@/components/patterns/SeverityBadge";
 import { FindingsBySeverityBars } from "@/components/patterns/charts";
+import { FindingPreviewModal } from "@/components/patterns/FindingPreviewModal";
 import { relativeTime } from "@/lib/utils";
 
 /**
@@ -49,6 +49,7 @@ export function CvePage() {
   const [result, setResult] = useState<CveLookupResult | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [nvdKey, setNvdKey] = useState("");
+  const [previewId, setPreviewId] = useState<string | null>(null);
   const [keyBusy, setKeyBusy] = useState(false);
 
   const techReq = useAsync(
@@ -74,6 +75,10 @@ export function CvePage() {
   );
 
   const technologies = result?.technologies ?? techReq.data ?? [];
+  useScanLiveRefresh(async () => {
+    await Promise.all([techReq.refetch(), findingsReq.refetch()]);
+  }, false);
+
   const cveFindings: Finding[] = useMemo(
     () =>
       (findingsReq.data?.[0] ?? []).filter(
@@ -286,11 +291,15 @@ export function CvePage() {
                       </TableHeader>
                       <TableBody>
                         {cveFindings.map((f) => (
-                          <TableRow key={f.id}>
+                          <TableRow key={f.id} className="cursor-pointer" onClick={() => setPreviewId(f.id)}>
                             <TableCell>
-                              <Link to={`/vulnerabilities/${f.id}`} className="font-medium text-primary hover:underline">
+                              <button
+                                type="button"
+                                className="text-left font-medium text-primary hover:underline"
+                                onClick={(e) => { e.stopPropagation(); setPreviewId(f.id); }}
+                              >
                                 {f.title}
-                              </Link>
+                              </button>
                               {f.location ? (
                                 <span className="block font-mono text-[11px] text-muted-foreground">{f.location}</span>
                               ) : null}
@@ -394,6 +403,12 @@ export function CvePage() {
           </div>
         </div>
       )}
+      <FindingPreviewModal
+        findingId={previewId}
+        open={previewId !== null}
+        onOpenChange={(o) => { if (!o) setPreviewId(null); }}
+        onChanged={() => void findingsReq.refetch()}
+      />
     </div>
   );
 }

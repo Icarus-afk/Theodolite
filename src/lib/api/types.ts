@@ -215,7 +215,7 @@ export interface Settings {
 }
 
 export interface SearchResultItem {
-  kind: "workspace" | "project" | "scope_rule";
+  kind: "workspace" | "project" | "scope_rule" | "finding" | "asset" | "scan";
   id: string;
   title: string;
   subtitle: string;

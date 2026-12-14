@@ -4,7 +4,7 @@ import { Bug, History, Play, Search } from "lucide-react";
 
 import { useApp } from "@/context/AppContext";
 import { useToast } from "@/context/ToastContext";
-import { useAsync, useDebouncedValue } from "@/lib/hooks";
+import { useAsync, useDebouncedValue, useScanLiveRefresh } from "@/lib/hooks";
 import * as api from "@/lib/api/client";
 import type { FindingDetail, FindingStatus } from "@/lib/api/types";
 import { toApiError } from "@/lib/api/types";
@@ -30,6 +30,7 @@ import {
 import { PageHeader } from "@/components/patterns/PageHeader";
 import { EmptyState, ErrorState, LoadingState } from "@/components/patterns/states";
 import { EvidenceViewer } from "@/components/patterns/EvidenceViewer";
+import { FindingPreviewModal } from "@/components/patterns/FindingPreviewModal";
 import {
   FINDING_STATUSES,
   FindingStatusBadge,
@@ -52,6 +53,7 @@ export function VulnerabilitiesPage() {
   const [status, setStatus] = useState<string>("__all__");
   const [projectFilter, setProjectFilter] = useState<string>("__all__");
   const [page, setPage] = useState(0);
+  const [previewId, setPreviewId] = useState<string | null>(null);
 
   const { data, error, loading, refetch } = useAsync(
     async () => {
@@ -67,6 +69,8 @@ export function VulnerabilitiesPage() {
     },
     [profileId, severity, status, projectFilter, debounced, page],
   );
+
+  useScanLiveRefresh(() => refetch(), false);
 
   const findings = useMemo(() => data?.[0] ?? [], [data]);
   const total = data?.[1] ?? 0;
@@ -127,7 +131,7 @@ export function VulnerabilitiesPage() {
               setQuery(e.target.value);
               setPage(0);
             }}
-            placeholder="Search title, description…"
+            placeholder="Full-text: title, description, location…"
             aria-label="Search findings"
             className="pl-8"
           />
@@ -195,11 +199,15 @@ export function VulnerabilitiesPage() {
               </TableHeader>
               <TableBody>
                 {findings.map((f) => (
-                  <TableRow key={f.id}>
+                  <TableRow key={f.id} className="cursor-pointer" onClick={() => setPreviewId(f.id)}>
                     <TableCell>
-                      <Link to={`/vulnerabilities/${f.id}`} className="font-medium text-primary hover:underline">
+                      <button
+                        type="button"
+                        className="text-left font-medium text-primary hover:underline"
+                        onClick={(e) => { e.stopPropagation(); setPreviewId(f.id); }}
+                      >
                         {f.title}
-                      </Link>
+                      </button>
                       {f.location ? (
                         <span className="block max-w-md truncate font-mono text-xs text-muted-foreground">{f.location}</span>
                       ) : null}
@@ -220,6 +228,12 @@ export function VulnerabilitiesPage() {
               </TableBody>
             </Table>
           </div>
+          <FindingPreviewModal
+            findingId={previewId}
+            open={previewId !== null}
+            onOpenChange={(o) => { if (!o) setPreviewId(null); }}
+            onChanged={() => void refetch()}
+          />
           <div className="mt-3 flex items-center justify-between">
             <span className="text-sm text-muted-foreground">Page {page + 1}</span>
             <div className="flex gap-2">
@@ -249,6 +263,8 @@ export function FindingDetailPage() {
     },
     [profileId, findingId],
   );
+
+  useScanLiveRefresh(() => refetch(), false);
 
   const detail: FindingDetail | null = data;
   const finding = detail?.finding;

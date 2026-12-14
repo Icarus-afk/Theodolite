@@ -239,7 +239,7 @@ pub struct Settings {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SearchResultItem {
-    pub kind: String, // "workspace" | "project" | "scope_rule" | "asset" | "finding"
+    pub kind: String, // "workspace" | "project" | "scope_rule" | "finding" | "asset" | "scan"
     pub id: String,
     pub title: String,
     pub subtitle: String,

@@ -356,7 +356,17 @@ pub async fn list_findings(
         where_clause.push_str(" AND f.status = ?");
     }
     let q = query.trim();
-    if !q.is_empty() {
+    let fts = if q.is_empty() {
+        None
+    } else {
+        crate::search_svc::match_expr(q)
+    };
+    let use_fts = fts.is_some();
+    if use_fts {
+        where_clause.push_str(
+            " AND f.rowid IN (SELECT rowid FROM findings_fts WHERE findings_fts MATCH ?)",
+        );
+    } else if !q.is_empty() {
         where_clause.push_str(
             " AND (lower(f.title) LIKE lower(?) OR lower(COALESCE(f.description,'')) LIKE lower(?) OR lower(f.fingerprint) LIKE lower(?))",
         );
@@ -377,15 +387,25 @@ pub async fn list_findings(
     if let Some(s) = status {
         cq = cq.bind(s);
     }
-    if !q.is_empty() {
+    if use_fts {
+        cq = cq.bind(fts.as_deref().unwrap_or(""));
+    } else if !q.is_empty() {
         cq = cq.bind(&like).bind(&like).bind(&like);
     }
     let total = cq.fetch_one(pool).await?;
 
     let sev_rank = "CASE f.severity WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 WHEN 'low' THEN 3 ELSE 4 END";
+    let order = if use_fts {
+        // Relevance first, then severity, then recency.
+        format!(
+            "(SELECT bm25(findings_fts) FROM findings_fts WHERE findings_fts.rowid = f.rowid) ASC, {sev_rank}, f.last_detected_at DESC"
+        )
+    } else {
+        format!("{sev_rank}, f.last_detected_at DESC")
+    };
     let sql = format!(
         "SELECT f.* FROM findings f JOIN projects p ON p.id = f.project_id {where_clause} \
-         ORDER BY {sev_rank}, f.last_detected_at DESC LIMIT ? OFFSET ?"
+         ORDER BY {order} LIMIT ? OFFSET ?"
     );
     let mut b = sqlx::query(sqlx::AssertSqlSafe(sql.clone())).bind(profile_id);
     if let Some(pid) = project_filter {
@@ -397,7 +417,9 @@ pub async fn list_findings(
     if let Some(s) = status {
         b = b.bind(s);
     }
-    if !q.is_empty() {
+    if use_fts {
+        b = b.bind(fts.as_deref().unwrap_or(""));
+    } else if !q.is_empty() {
         b = b.bind(&like).bind(&like).bind(&like);
     }
     let rows = b

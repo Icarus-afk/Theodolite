@@ -2,7 +2,7 @@ import { useMemo, useState } from "react";
 import { Play, Shield } from "lucide-react";
 
 import { useApp } from "@/context/AppContext";
-import { useAsync } from "@/lib/hooks";
+import { useAsync, useScanLiveRefresh } from "@/lib/hooks";
 import * as api from "@/lib/api/client";
 import type { Finding } from "@/lib/api/types";
 import { Button } from "@/components/ui/button";
@@ -21,8 +21,8 @@ import { EmptyState, ErrorState, LoadingState } from "@/components/patterns/stat
 import { SeverityBadge } from "@/components/patterns/SeverityBadge";
 import { VerdictBadge } from "@/components/patterns/VerdictBadge";
 import { StartScanDialog } from "@/components/dialogs/StartScanDialog";
+import { FindingPreviewModal } from "@/components/patterns/FindingPreviewModal";
 import { relativeTime } from "@/lib/utils";
-import { Link } from "react-router-dom";
 
 const WEB_CATEGORIES = new Set([
   "web_security",
@@ -46,6 +46,7 @@ export function WebSecurityPage() {
   );
   const [projectId, setProjectId] = useState("");
   const [startOpen, setStartOpen] = useState(false);
+  const [previewId, setPreviewId] = useState<string | null>(null);
 
   const effectiveProjectId = projectId || activeProjects[0]?.id || "";
   const project = app.projects.find((p) => p.id === effectiveProjectId);
@@ -57,6 +58,8 @@ export function WebSecurityPage() {
     },
     [profileId, effectiveProjectId],
   );
+
+  useScanLiveRefresh(() => refetch(), false);
 
   const webFindings: Finding[] = useMemo(() => {
     const all = data?.[0] ?? [];
@@ -126,11 +129,15 @@ export function WebSecurityPage() {
             </TableHeader>
             <TableBody>
               {webFindings.map((f) => (
-                <TableRow key={f.id}>
+                <TableRow key={f.id} className="cursor-pointer" onClick={() => setPreviewId(f.id)}>
                   <TableCell>
-                    <Link to={`/vulnerabilities/${f.id}`} className="font-medium text-primary hover:underline">
+                    <button
+                      type="button"
+                      className="text-left font-medium text-primary hover:underline"
+                      onClick={(e) => { e.stopPropagation(); setPreviewId(f.id); }}
+                    >
                       {f.title}
-                    </Link>
+                    </button>
                     {f.location ? (
                       <span className="block max-w-lg truncate font-mono text-xs text-muted-foreground">{f.location}</span>
                     ) : null}
@@ -149,6 +156,13 @@ export function WebSecurityPage() {
           </Table>
         </div>
       )}
+
+      <FindingPreviewModal
+        findingId={previewId}
+        open={previewId !== null}
+        onOpenChange={(o) => { if (!o) setPreviewId(null); }}
+        onChanged={() => void refetch()}
+      />
 
       {profileId && effectiveProjectId ? (
         <StartScanDialog

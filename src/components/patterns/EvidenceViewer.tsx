@@ -4,7 +4,7 @@ import { ChevronDown, ChevronRight, ShieldCheck } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import type { Evidence } from "@/lib/api/types";
-import { cn } from "@/lib/utils";
+import { cn, formatDateTime } from "@/lib/utils";
 import { CopyButton } from "./CopyButton";
 
 /**
@@ -53,7 +53,7 @@ export function EvidenceViewer({ evidence }: { evidence: Evidence[] }) {
                 </span>
               ) : null}
               <span className="ml-auto text-xs text-muted-foreground">
-                {new Date(ev.collectedAt).toLocaleString()}
+                {formatDateTime(ev.collectedAt)}
               </span>
             </button>
             {open ? (

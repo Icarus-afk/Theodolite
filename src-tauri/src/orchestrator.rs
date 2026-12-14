@@ -167,8 +167,55 @@ fn scope_allows(rules: &[ScopeRule], target: &str) -> bool {
 struct StageOutcome {
     observations: usize,
     findings: usize,
+    new_findings: usize,
+    finding_ids: Vec<String>,
     notes: Vec<String>,
     failed: Option<String>,
+}
+
+fn emit_progress(req: &ScanRequest, stage: &str, status: &str, message: &str, counts: Value) {
+    if let Some(sink) = &req.progress {
+        sink(ProgressEvent {
+            scan_id: req.scan_id.clone(),
+            correlation_id: req.correlation_id.clone(),
+            stage_key: stage.to_string(),
+            status: status.to_string(),
+            message: message.to_string(),
+            counts,
+        });
+    }
+}
+
+/// Persist a log line and stream it live in one step, so the log tail and
+/// any refetch-triggering listeners always see the same line.
+async fn append_log_and_emit(
+    pool: &SqlitePool,
+    req: &ScanRequest,
+    stage: &str,
+    level: &str,
+    message: &str,
+) {
+    let _ = scans_svc::append_log(pool, &req.scan_id, &req.project_id, stage, level, message).await;
+    emit_progress(req, stage, "log", message, json!({ "level": level }));
+}
+
+fn build_summary(
+    req: &ScanRequest,
+    stages: &[String],
+    total_obs: usize,
+    total_findings: usize,
+    new_findings: usize,
+    retest_fixed: usize,
+) -> Value {
+    json!({
+        "observations": total_obs,
+        "findings": total_findings,
+        "newFindings": new_findings,
+        "retestFixed": retest_fixed,
+        "stages": stages,
+        "scopeRevision": req.scope_revision,
+        "correlationId": req.correlation_id,
+    })
 }
 
 /// Run a scan end-to-end. Called from a spawned task by the command layer;
@@ -243,23 +290,19 @@ async fn run_scan_inner(
 
     let mut total_obs = 0usize;
     let mut total_findings = 0usize;
-    let new_findings = 0usize;
-    let retest_observed_ids: Vec<String> = Vec::new();
+    let mut new_findings = 0usize;
+    let mut retest_observed_ids: Vec<String> = Vec::new();
     let mut any_failed = false;
     let mut cancelled = false;
 
     let emit = |stage: &str, status: &str, message: &str, counts: Value| {
-        if let Some(sink) = &req.progress {
-            sink(ProgressEvent {
-                scan_id: req.scan_id.clone(),
-                correlation_id: req.correlation_id.clone(),
-                stage_key: stage.to_string(),
-                status: status.to_string(),
-                message: message.to_string(),
-                counts,
-            });
-        }
+        emit_progress(req, stage, status, message, counts);
     };
+
+    // Persist an empty summary up front so the UI never shows a blank {}
+    // while the first (potentially long) stage is still running.
+    let empty_summary = build_summary(req, &stages, 0, 0, 0, 0);
+    scans_svc::set_scan_status(pool, &req.scan_id, "running", Some(&empty_summary), None).await?;
 
     for stage in &stages {
         if *cancel.borrow() {
@@ -273,14 +316,15 @@ async fn run_scan_inner(
                 Some("Cancelled by user"),
             )
             .await?;
+            let m = format!("✘ {stage} cancelled before start");
+            append_log_and_emit(pool, req, stage, "warn", &m).await;
+            emit(stage, "cancelled", &m, json!({}));
             continue;
         }
         scans_svc::set_stage_status(pool, &req.scan_id, stage, "running", None, None).await?;
         {
             let m = format!("▶ {stage} started");
-            let _ =
-                scans_svc::append_log(pool, &req.scan_id, &req.project_id, stage, "info", &m).await;
-            emit(stage, "log", &m, json!({ "level": "info" }));
+            append_log_and_emit(pool, req, stage, "info", &m).await;
         }
         emit(stage, "running", &format!("{stage} started"), json!({}));
 
@@ -302,6 +346,8 @@ async fn run_scan_inner(
             Ok(o) => {
                 total_obs += o.observations;
                 total_findings += o.findings;
+                new_findings += o.new_findings;
+                retest_observed_ids.extend(o.finding_ids.iter().cloned());
                 let status = if o.failed.is_some() {
                     any_failed = true;
                     "completed_with_errors"
@@ -311,6 +357,7 @@ async fn run_scan_inner(
                 let details = json!({
                     "observations": o.observations,
                     "findings": o.findings,
+                    "newFindings": o.new_findings,
                     "notes": o.notes,
                 });
                 scans_svc::set_stage_status(
@@ -323,16 +370,7 @@ async fn run_scan_inner(
                 )
                 .await?;
                 for note in &o.notes {
-                    let _ = scans_svc::append_log(
-                        pool,
-                        &req.scan_id,
-                        &req.project_id,
-                        stage,
-                        "info",
-                        note,
-                    )
-                    .await;
-                    emit(stage, "log", note, json!({ "level": "info" }));
+                    append_log_and_emit(pool, req, stage, "info", note).await;
                 }
                 {
                     let lvl = if o.failed.is_some() {
@@ -344,12 +382,21 @@ async fn run_scan_inner(
                         "✔ {stage} {status} — {} observation(s), {} finding(s)",
                         o.observations, o.findings
                     );
-                    let _ =
-                        scans_svc::append_log(pool, &req.scan_id, &req.project_id, stage, lvl, &m)
-                            .await;
-                    emit(stage, "log", &m, json!({ "level": lvl }));
+                    append_log_and_emit(pool, req, stage, lvl, &m).await;
                 }
                 emit(stage, status, &format!("{stage} {status}"), details);
+                // Live summary: persist running totals after every stage so
+                // the header counts never lag behind the log tail.
+                let live_summary =
+                    build_summary(req, &stages, total_obs, total_findings, new_findings, 0);
+                scans_svc::set_scan_status(
+                    pool,
+                    &req.scan_id,
+                    "running",
+                    Some(&live_summary),
+                    None,
+                )
+                .await?;
             }
             Err(e) => {
                 any_failed = true;
@@ -358,16 +405,7 @@ async fn run_scan_inner(
                     .await?;
                 {
                     let m = format!("✘ {stage} failed: {msg}");
-                    let _ = scans_svc::append_log(
-                        pool,
-                        &req.scan_id,
-                        &req.project_id,
-                        stage,
-                        "error",
-                        &m,
-                    )
-                    .await;
-                    emit(stage, "log", &m, json!({ "level": "error" }));
+                    append_log_and_emit(pool, req, stage, "error", &m).await;
                 }
                 emit(stage, "failed", &msg, json!({}));
             }
@@ -410,15 +448,14 @@ async fn run_scan_inner(
     } else {
         "completed"
     };
-    let summary = json!({
-        "observations": total_obs,
-        "findings": total_findings,
-        "new_findings": new_findings,
-        "retest_fixed": retest_fixed,
-        "stages": stages,
-        "scope_revision": req.scope_revision,
-        "correlation_id": req.correlation_id,
-    });
+    let summary = build_summary(
+        req,
+        &stages,
+        total_obs,
+        total_findings,
+        new_findings,
+        retest_fixed,
+    );
     scans_svc::set_scan_status(pool, &req.scan_id, final_status, Some(&summary), None).await?;
     emit("scan", final_status, "scan finished", summary.clone());
     let _ = audit(
@@ -511,6 +548,8 @@ async fn run_stage(
             Ok(StageOutcome {
                 observations,
                 findings: 0,
+                new_findings: 0,
+                finding_ids: Vec::new(),
                 notes,
                 failed: None,
             })
@@ -542,6 +581,8 @@ async fn run_stage(
             Ok(StageOutcome {
                 observations: count,
                 findings: 0,
+                new_findings: 0,
+                finding_ids: Vec::new(),
                 notes: out.notes,
                 failed: None,
             })
@@ -625,6 +666,8 @@ async fn run_stage(
             Ok(StageOutcome {
                 observations,
                 findings: 0,
+                new_findings: 0,
+                finding_ids: Vec::new(),
                 notes,
                 failed: None,
             })
@@ -639,6 +682,8 @@ async fn run_stage(
                 return Ok(StageOutcome {
                     observations: 0,
                     findings: 0,
+                    new_findings: 0,
+                    finding_ids: Vec::new(),
                     notes: vec!["no in-scope web URLs to check (run http_probe first)".into()],
                     failed: None,
                 });
@@ -653,17 +698,25 @@ async fn run_stage(
             .await;
             let mut observations = 0usize;
             let mut findings = 0usize;
+            let mut new_findings = 0usize;
+            let mut finding_ids: Vec<String> = Vec::new();
             for o in &out.observations {
                 persist_observation(pool, req, o).await?;
                 observations += 1;
             }
             for f in &out.findings {
-                persist_finding(pool, req, "builtin:webchecks", f).await?;
+                let (fid, created) = persist_finding(pool, req, "builtin:webchecks", f).await?;
                 findings += 1;
+                if created {
+                    new_findings += 1;
+                }
+                finding_ids.push(fid);
             }
             Ok(StageOutcome {
                 observations,
                 findings,
+                new_findings,
+                finding_ids,
                 notes: out.notes,
                 failed: None,
             })
@@ -703,17 +756,25 @@ async fn run_stage(
             .await;
             let mut observations = 0usize;
             let mut findings = 0usize;
+            let mut new_findings = 0usize;
+            let mut finding_ids: Vec<String> = Vec::new();
             for o in &out.observations {
                 persist_observation(pool, req, o).await?;
                 observations += 1;
             }
             for f in &out.findings {
-                persist_finding(pool, req, "builtin:tls", f).await?;
+                let (fid, created) = persist_finding(pool, req, "builtin:tls", f).await?;
                 findings += 1;
+                if created {
+                    new_findings += 1;
+                }
+                finding_ids.push(fid);
             }
             Ok(StageOutcome {
                 observations,
                 findings,
+                new_findings,
+                finding_ids,
                 notes: out.notes,
                 failed: None,
             })
@@ -731,6 +792,8 @@ async fn run_stage(
                 return Ok(StageOutcome {
                     observations: 0,
                     findings: 0,
+                    new_findings: 0,
+                    finding_ids: Vec::new(),
                     notes: vec!["no in-scope targets for port scan".into()],
                     failed: None,
                 });
@@ -755,6 +818,8 @@ async fn run_stage(
                     Ok(StageOutcome {
                         observations,
                         findings: 0,
+                        new_findings: 0,
+                        finding_ids: Vec::new(),
                         notes: out.notes,
                         failed: None,
                     })
@@ -762,6 +827,8 @@ async fn run_stage(
                 Err(e) => Ok(StageOutcome {
                     observations: 0,
                     findings: 0,
+                    new_findings: 0,
+                    finding_ids: Vec::new(),
                     notes: Vec::new(),
                     failed: Some(format!("nmap stage unavailable: {e}")),
                 }),
@@ -777,6 +844,8 @@ async fn run_stage(
                 return Ok(StageOutcome {
                     observations: 0,
                     findings: 0,
+                    new_findings: 0,
+                    finding_ids: Vec::new(),
                     notes: vec!["no in-scope seed URLs to crawl".into()],
                     failed: None,
                 });
@@ -803,6 +872,8 @@ async fn run_stage(
                     Ok(StageOutcome {
                         observations,
                         findings: 0,
+                        new_findings: 0,
+                        finding_ids: Vec::new(),
                         notes: vec!["crawled with katana".into()],
                         failed: None,
                     })
@@ -831,6 +902,8 @@ async fn run_stage(
                     Ok(StageOutcome {
                         observations,
                         findings: 0,
+                        new_findings: 0,
+                        finding_ids: Vec::new(),
                         notes,
                         failed: None,
                     })
@@ -847,6 +920,8 @@ async fn run_stage(
                 return Ok(StageOutcome {
                     observations: 0,
                     findings: 0,
+                    new_findings: 0,
+                    finding_ids: Vec::new(),
                     notes: vec!["no in-scope URLs for template checks".into()],
                     failed: None,
                 });
@@ -863,13 +938,21 @@ async fn run_stage(
             {
                 Ok(out) => {
                     let mut findings = 0usize;
+                    let mut new_findings = 0usize;
+                    let mut finding_ids: Vec<String> = Vec::new();
                     for f in &out.findings {
-                        persist_finding(pool, req, "nuclei", f).await?;
+                        let (fid, created) = persist_finding(pool, req, "nuclei", f).await?;
                         findings += 1;
+                        if created {
+                            new_findings += 1;
+                        }
+                        finding_ids.push(fid);
                     }
                     Ok(StageOutcome {
                         observations: 0,
                         findings,
+                        new_findings,
+                        finding_ids,
                         notes: out.notes,
                         failed: None,
                     })
@@ -877,6 +960,8 @@ async fn run_stage(
                 Err(e) => Ok(StageOutcome {
                     observations: 0,
                     findings: 0,
+                    new_findings: 0,
+                    finding_ids: Vec::new(),
                     notes: Vec::new(),
                     failed: Some(format!("nuclei stage unavailable: {e}")),
                 }),
@@ -928,18 +1013,11 @@ async fn persist_observation(
             }
         })
         .unwrap_or_default();
-    let _ = scans_svc::append_log(
-        pool,
-        &req.scan_id,
-        &req.project_id,
-        stage_key,
-        "info",
-        &format!(
-            "{} {} → {}{}",
-            o.source, o.asset_type, o.canonical_value, tech_note
-        ),
-    )
-    .await;
+    let message = format!(
+        "{} {} → {}{}",
+        o.source, o.asset_type, o.canonical_value, tech_note
+    );
+    append_log_and_emit(pool, req, stage_key, "info", &message).await;
     Ok(())
 }
 
@@ -963,9 +1041,9 @@ async fn persist_finding(
     req: &ScanRequest,
     source: &str,
     f: &NormalizedFinding,
-) -> AppResult<()> {
+) -> AppResult<(String, bool)> {
     let asset_id = resolve_finding_asset(pool, req, f).await;
-    findings_svc::ingest_finding(
+    let result = findings_svc::ingest_finding(
         pool,
         &req.project_id,
         Some(&req.scan_id),
@@ -974,21 +1052,14 @@ async fn persist_finding(
         asset_id.as_deref(),
     )
     .await?;
-    let _ = scans_svc::append_log(
-        pool,
-        &req.scan_id,
-        &req.project_id,
-        stage_for_source(source),
-        "warn",
-        &format!(
-            "finding [{}] {} — {}",
-            f.severity,
-            f.title,
-            f.location.clone().unwrap_or_else(|| "n/a".into())
-        ),
-    )
-    .await;
-    Ok(())
+    let message = format!(
+        "finding [{}] {} — {}",
+        f.severity,
+        f.title,
+        f.location.clone().unwrap_or_else(|| "n/a".into())
+    );
+    append_log_and_emit(pool, req, stage_for_source(source), "warn", &message).await;
+    Ok(result)
 }
 
 async fn resolve_finding_asset(

@@ -17,6 +17,7 @@ pub mod reports_svc;
 pub mod scans_svc;
 pub mod scheduler_svc;
 pub mod scope;
+pub mod search_svc;
 pub mod services;
 pub mod tools_svc;
 

@@ -1093,6 +1093,357 @@ async fn pdf_report_generates_real_pdf_artifact() {
     assert!(std::fs::read(&dest).unwrap().starts_with(b"%PDF"));
 }
 
+/// FTS5: global search finds findings/assets/scans by words in any field,
+/// list queries rank by relevance, and FTS stays in sync across updates.
+#[tokio::test]
+async fn fts_global_and_list_search_find_and_rank() {
+    let (pool, _dir) = fresh_pool().await;
+    let (profile, _ws, project) = seed(&pool).await;
+    services::add_scope_rule(
+        &pool,
+        &profile,
+        &project,
+        ScopeKind::Domain,
+        "example.com",
+        RuleEffect::Allow,
+        None,
+    )
+    .await
+    .unwrap();
+
+    // Assets: two hostnames sharing a token.
+    for v in ["api.example.com", "db.example.com"] {
+        assets_svc::upsert_asset(
+            &pool,
+            &project,
+            None,
+            &UpsertInput {
+                asset_type: "hostname".into(),
+                canonical_value: v.into(),
+                display_name: None,
+                status: "active".into(),
+                source: "test".into(),
+                metadata: json!({}),
+                relationship: None,
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    // Findings with distinctive vocabulary.
+    let mk = |title: &str, desc: &str| theodolite_lib::engines::NormalizedFinding {
+        title: title.into(),
+        description: Some(desc.into()),
+        category: Some("web_security".into()),
+        severity: "high".into(),
+        scanner_severity: Some("high".into()),
+        confidence: "high".into(),
+        affected_asset_type: Some("hostname".into()),
+        affected_asset_value: Some("api.example.com".into()),
+        location: Some("https://api.example.com/login".into()),
+        remediation: Some("Enable HSTS and rotate session cookies".into()),
+        external_refs: vec![],
+        evidence: vec![],
+        metadata: json!({}),
+    };
+    let (fid1, _) = findings_svc::ingest_finding(
+        &pool,
+        &project,
+        None,
+        "test",
+        &mk("Missing HSTS header", "Strict Transport Security is absent"),
+        None,
+    )
+    .await
+    .unwrap();
+    let (fid2, _) = findings_svc::ingest_finding(
+        &pool,
+        &project,
+        None,
+        "test",
+        &mk(
+            "Verbose server banner",
+            "nginx version disclosed in headers",
+        ),
+        None,
+    )
+    .await
+    .unwrap();
+
+    // Global search: multi-word FTS across findings.
+    let hits = theodolite_lib::search_svc::global_search(&pool, &profile, "strict transport")
+        .await
+        .unwrap();
+    assert!(
+        hits.iter().any(|h| h.kind == "finding" && h.id == fid1),
+        "expected finding hit for 'strict transport', got: {:?}",
+        hits.iter()
+            .map(|h| (h.kind.clone(), h.title.clone()))
+            .collect::<Vec<_>>()
+    );
+    assert!(hits.iter().all(|h| h.kind != "finding" || h.id == fid1));
+
+    // Global search: asset host token.
+    let hits = theodolite_lib::search_svc::global_search(&pool, &profile, "db example")
+        .await
+        .unwrap();
+    assert!(
+        hits.iter()
+            .any(|h| h.kind == "asset" && h.title == "db.example.com"),
+        "expected asset hit, got: {:?}",
+        hits.iter()
+            .map(|h| (h.kind.clone(), h.title.clone()))
+            .collect::<Vec<_>>()
+    );
+
+    // List search: relevance path finds the banner finding by description word.
+    let (rows, total) =
+        findings_svc::list_findings(&pool, &profile, Some(&project), None, None, "nginx", 10, 0)
+            .await
+            .unwrap();
+    assert_eq!(total, 1);
+    assert_eq!(rows[0].id, fid2);
+
+    // Multi-term AND: both words must match.
+    let (rows, total) = findings_svc::list_findings(
+        &pool,
+        &profile,
+        Some(&project),
+        None,
+        None,
+        "strict absent",
+        10,
+        0,
+    )
+    .await
+    .unwrap();
+    assert_eq!(total, 1);
+    assert_eq!(rows[0].id, fid1);
+
+    // Asset list search.
+    let (rows, total) =
+        assets_svc::list_assets(&pool, &profile, &project, None, None, "api", 10, 0)
+            .await
+            .unwrap();
+    assert_eq!(total, 1);
+    assert_eq!(rows[0].canonical_value, "api.example.com");
+
+    // Sync: retitling a finding moves it in the index.
+    sqlx::query("UPDATE findings SET title = 'Renamed banner issue' WHERE id = ?")
+        .bind(&fid2)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let hits = theodolite_lib::search_svc::global_search(&pool, &profile, "renamed")
+        .await
+        .unwrap();
+    assert!(hits.iter().any(|h| h.kind == "finding" && h.id == fid2));
+    let gone = theodolite_lib::search_svc::global_search(&pool, &profile, "verbose")
+        .await
+        .unwrap();
+    assert!(
+        !gone.iter().any(|h| h.kind == "finding" && h.id == fid2),
+        "stale FTS entry must be removed after UPDATE"
+    );
+
+    // Profile isolation: another profile sees nothing.
+    let other = services::create_profile(&pool, "Other User").await.unwrap();
+    let hits = theodolite_lib::search_svc::global_search(&pool, &other.id, "strict")
+        .await
+        .unwrap();
+    assert!(hits.iter().all(|h| h.kind != "finding"));
+}
+
+/// Regression: the scan summary must be persisted live (after each stage),
+/// with camelCase keys the UI reads, and `newFindings` must count only
+/// findings created by this scan (deduped re-observations do not inflate it).
+#[tokio::test]
+async fn scan_summary_is_live_and_counts_new_findings() {
+    let (pool, _dir) = fresh_pool().await;
+    let (profile, _ws, project) = seed(&pool).await;
+
+    // Local fixture with weak headers -> web_checks produces findings.
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("set-cookie", "sessionid=abc123; Path=/")
+                .set_body_string("<html><head><title>Fixture</title></head><body>ok</body></html>"),
+        )
+        .mount(&server)
+        .await;
+    let fixture_url = format!("{}/", server.uri());
+    let host = url::Url::parse(&fixture_url)
+        .unwrap()
+        .host_str()
+        .unwrap()
+        .to_string();
+    services::add_scope_rule(
+        &pool,
+        &profile,
+        &project,
+        ScopeKind::IpAddress,
+        &host,
+        RuleEffect::Allow,
+        None,
+    )
+    .await
+    .unwrap();
+    services::add_scope_rule(
+        &pool,
+        &profile,
+        &project,
+        ScopeKind::Url,
+        &fixture_url,
+        RuleEffect::Allow,
+        None,
+    )
+    .await
+    .unwrap();
+
+    scans_svc::ensure_builtin_profiles(&pool).await.unwrap();
+    let (builtin_id, config) = scans_svc::resolve_profile(&pool, "quick_web")
+        .await
+        .unwrap();
+    let rules = services::fetch_rules(&pool, &project).await.unwrap();
+    let snapshot = serde_json::to_value(&rules).unwrap();
+    let stages = vec!["web_checks".to_string(), "tls_inspect".to_string()];
+    let scan = scans_svc::create_scan(
+        &pool,
+        &profile,
+        &project,
+        &builtin_id,
+        &config,
+        None,
+        &snapshot,
+        &stages,
+    )
+    .await
+    .unwrap();
+
+    let events: Arc<std::sync::Mutex<Vec<orchestrator::ProgressEvent>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink_events = events.clone();
+    let sink: orchestrator::ProgressSink = Arc::new(move |e| {
+        sink_events.lock().unwrap().push(e);
+    });
+
+    let req = orchestrator::ScanRequest {
+        scan_id: scan.id.clone(),
+        correlation_id: scan.correlation_id.clone(),
+        project_id: project.clone(),
+        profile_id: profile.clone(),
+        profile_config: config.clone(),
+        scope_revision: None,
+        scope_snapshot: snapshot.clone(),
+        scope_rules: rules,
+        stages: stages.clone(),
+        extra_secrets: vec![],
+        auth_label: None,
+        is_retest: false,
+        retest_source_prefix: None,
+        progress: Some(sink),
+    };
+    let summary = orchestrator::run_scan(pool.clone(), Arc::new(ScanRegistry::new()), req)
+        .await
+        .unwrap();
+
+    // Final summary uses camelCase keys the UI reads.
+    assert_eq!(
+        summary.get("newFindings").and_then(|v| v.as_u64()),
+        Some(summary["findings"].as_u64().unwrap())
+    );
+    assert!(
+        summary["findings"].as_u64().unwrap() > 0,
+        "fixture must yield findings: {summary}"
+    );
+    assert!(
+        summary.get("new_findings").is_none(),
+        "snake_case key must not return: {summary}"
+    );
+
+    let after = scans_svc::get_scan(&pool, &profile, &scan.id)
+        .await
+        .unwrap();
+    assert_eq!(after.status, "completed");
+    assert_eq!(after.summary["newFindings"], summary["newFindings"]);
+    assert_eq!(after.summary["observations"], summary["observations"]);
+
+    // Stage rows carry their own counts; the summary totals across stages.
+    let stage_rows = scans_svc::list_scan_stages(&pool, &scan.id).await.unwrap();
+    let web = stage_rows
+        .iter()
+        .find(|s| s.stage_key == "web_checks")
+        .expect("web_checks stage row");
+    assert_eq!(web.status, "completed");
+    let stage_findings: u64 = stage_rows
+        .iter()
+        .map(|s| s.details["findings"].as_u64().unwrap_or(0))
+        .sum();
+    assert_eq!(stage_findings, summary["findings"].as_u64().unwrap());
+    let stage_new: u64 = stage_rows
+        .iter()
+        .map(|s| s.details["newFindings"].as_u64().unwrap_or(0))
+        .sum();
+    assert_eq!(stage_new, summary["newFindings"].as_u64().unwrap());
+    assert!(web.details["findings"].as_u64().unwrap() > 0);
+
+    // Live events: per-finding log lines were streamed, not just persisted.
+    let ev = events.lock().unwrap();
+    assert!(
+        ev.iter()
+            .any(|e| e.status == "log" && e.message.contains("finding [")),
+        "expected streamed finding log lines, got: {:?}",
+        ev.iter().map(|e| e.message.clone()).collect::<Vec<_>>()
+    );
+
+    // Second run over the same fixture: findings dedupe, so newFindings
+    // must drop relative to the first run's total.
+    let rules2 = services::fetch_rules(&pool, &project).await.unwrap();
+    let scan2 = scans_svc::create_scan(
+        &pool,
+        &profile,
+        &project,
+        &builtin_id,
+        &config,
+        None,
+        &snapshot,
+        &stages,
+    )
+    .await
+    .unwrap();
+    let req2 = orchestrator::ScanRequest {
+        scan_id: scan2.id.clone(),
+        correlation_id: scan2.correlation_id.clone(),
+        project_id: project.clone(),
+        profile_id: profile.clone(),
+        profile_config: config.clone(),
+        scope_revision: None,
+        scope_snapshot: snapshot.clone(),
+        scope_rules: rules2,
+        stages: stages.clone(),
+        extra_secrets: vec![],
+        auth_label: None,
+        is_retest: true,
+        retest_source_prefix: Some("builtin:".into()),
+        progress: Some(Arc::new(|_| {})),
+    };
+    let summary2 = orchestrator::run_scan(pool.clone(), Arc::new(ScanRegistry::new()), req2)
+        .await
+        .unwrap();
+    assert_eq!(
+        summary2["findings"], summary["findings"],
+        "retest re-observes the same findings"
+    );
+    assert_eq!(
+        summary2["newFindings"].as_u64().unwrap(),
+        0,
+        "deduped re-observations must not count as new: {summary2}"
+    );
+}
+
 #[tokio::test]
 async fn scan_logs_persist_and_list_in_order() {
     let (pool, _dir) = fresh_pool().await;

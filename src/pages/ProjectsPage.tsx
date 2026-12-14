@@ -292,8 +292,7 @@ export function ProjectsPage() {
           onOpenChange={setWorkspaceOpen}
           profileId={profileId}
           onCreated={async (ws) => {
-            await app.refreshWorkspacesAndProjects();
-            toast.success(`Workspace "${ws.name}" created`, "Now add a project to it.");
+            toast.success(`Workspace "${ws.name}" created`, "Switched into it — now add a project.");
           }}
         />
         <CreateProjectDialog

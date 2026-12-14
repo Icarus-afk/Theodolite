@@ -113,6 +113,18 @@ export function StartScanDialog({
     };
   }, []);
 
+  const bufferRef = useRef<ScanProgressEvent[]>([]);
+
+  // Reset transient run state when the dialog closes so reopening never
+  // shows a stale "Scan running" panel for a finished scan.
+  useEffect(() => {
+    if (!open) {
+      setRunning(null);
+      setCancelling(false);
+      bufferRef.current = [];
+    }
+  }, [open]);
+
   const [customStages, setCustomStages] = useState<string[] | null>(null);
   const [saveName, setSaveName] = useState("");
   const [savingProfile, setSavingProfile] = useState(false);
@@ -159,8 +171,10 @@ export function StartScanDialog({
   const handleStart = async () => {
     setBusy(true);
     setError(null);
+    bufferRef.current = [];
     try {
       // Subscribe to progress before launching so no early event is missed.
+      // Events arriving before the scanId is known are buffered, not dropped.
       if (unlistenRef.current) {
         unlistenRef.current();
         unlistenRef.current = null;
@@ -168,13 +182,18 @@ export function StartScanDialog({
       const unlisten = await listen<ScanProgressEvent>("scan-progress", (event) => {
         const payload = event.payload;
         setRunning((prev) => {
-          if (!prev || prev.scanId !== payload.scanId) return prev;
+          if (!prev) {
+            bufferRef.current = [...bufferRef.current.slice(-199), payload];
+            return prev;
+          }
+          if (prev.scanId !== payload.scanId) return prev;
           const done =
             payload.stageKey === "scan" &&
             ["completed", "completed_with_errors", "failed", "cancelled"].includes(payload.status);
+          if (done) setCancelling(false);
           return {
             ...prev,
-            events: [...prev.events.slice(-59), payload],
+            events: [...prev.events, payload],
             done: done ? true : prev.done,
           };
         });
@@ -194,13 +213,16 @@ export function StartScanDialog({
       if (!scanId) {
         throw new Error("Scan started but the server did not return a scan id; refresh the scan list.");
       }
-      setRunning({ scanId, correlationId, events: [], done: false });
+      const buffered = bufferRef.current.filter((e) => e.scanId === scanId);
+      bufferRef.current = [];
+      setRunning({ scanId, correlationId, events: buffered, done: false });
       onStarted?.(scanId);
       toast.success("Scan started", "Progress streams live below; you can close this dialog and keep working.");
     } catch (e) {
       setError(toApiError(e).message);
       unlistenRef.current?.();
       unlistenRef.current = null;
+      bufferRef.current = [];
     } finally {
       setBusy(false);
     }
@@ -213,8 +235,9 @@ export function StartScanDialog({
     try {
       await api.cancelScan(profileId, running.scanId);
       toast.success("Cancellation requested", "Queued work stops and child processes are terminated.");
-      // Status flips to terminal via progress events above; reset shortly after.
-      window.setTimeout(() => setCancelling(false), 4000);
+      // Reset when the terminal scan event arrives (see handleStart);
+      // safety timeout in case the event is missed.
+      window.setTimeout(() => setCancelling(false), 15000);
     } catch (e) {
       setCancelling(false);
       toast.error("Could not cancel scan", toApiError(e).message);
@@ -422,7 +445,12 @@ export function StartScanDialog({
                   <Badge variant="secondary">Done</Badge>
                 )}
               </div>
-              <ScanLogTail profileId={profileId} scanId={running.scanId} maxHeight={260} />
+              <ScanLogTail
+                profileId={profileId}
+                scanId={running.scanId}
+                maxHeight={260}
+                liveEvents={running.events}
+              />
               <p className="mt-2 flex items-start gap-1.5 text-xs text-muted-foreground">
                 <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden />
                 Partial results are preserved if a stage fails — check the Project Overview tab.
