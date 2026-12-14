@@ -45,6 +45,26 @@ const SEVERITIES = ["critical", "high", "medium", "low", "informational"] as con
 
 const PAGE_SIZES = [25, 50, 100] as const;
 
+function retestStagesFor(category: string | null | undefined): string[] {
+  switch (category) {
+    case "tls":
+      return ["tls_inspect"];
+    case "template_check":
+      return ["http_probe", "template_checks"];
+    case "cve_intelligence":
+      return ["http_probe", "web_checks"];
+    case "cookie_security":
+    case "cors":
+    case "csp":
+    case "web_security":
+    case "transport":
+    case "information_disclosure":
+      return ["http_probe", "web_checks"];
+    default:
+      return ["dns_resolve", "http_probe", "web_checks", "tls_inspect"];
+  }
+}
+
 export function VulnerabilitiesPage() {
   const app = useApp();
   const toast = useToast();
@@ -820,6 +840,7 @@ export function FindingDetailPage() {
           projectId={project.id}
           projectName={project.name}
           title="Retest this finding"
+          initialStages={retestStagesFor(finding.category)}
           onStarted={() => {
             toast.success("Retest started", "Watch Discovery for stage progress; this finding reopens automatically if re-observed.");
           }}

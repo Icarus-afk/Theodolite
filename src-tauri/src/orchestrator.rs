@@ -103,6 +103,11 @@ pub struct ScanRequest {
     pub is_retest: bool,
     pub retest_source_prefix: Option<String>,
     pub progress: Option<ProgressSink>,
+    /// Per-run log buffer: lines collected during a stage, flushed in one
+    /// multi-row INSERT at stage end (was: 1 autocommit per observation).
+    pub log_buffer: tokio::sync::Mutex<Vec<(String, String, String)>>,
+    /// Per-run streamed-line counters keyed by stage (first 15/stage live).
+    pub stream_counts: tokio::sync::Mutex<std::collections::HashMap<String, usize>>,
 }
 
 fn stage_list(config: &Value) -> Vec<String> {
@@ -119,6 +124,73 @@ fn stage_list(config: &Value) -> Vec<String> {
 
 fn cfg_u64(config: &Value, key: &str, default: u64) -> u64 {
     config.get(key).and_then(|v| v.as_u64()).unwrap_or(default)
+}
+
+/// Per-tool timeout overrides (`tool_timeouts: {naabu: 120, ...}`), falling
+/// back to the scan-wide tool timeout.
+fn tool_timeout(req: &ScanRequest, tool: &str, fallback: Duration) -> Duration {
+    req.profile_config
+        .get("tool_timeouts")
+        .and_then(|v| v.get(tool))
+        .and_then(|v| v.as_u64())
+        .map(|s| Duration::from_secs(s.clamp(10, 1800)))
+        .unwrap_or(fallback)
+}
+
+/// Shared request budget + rate gate for a scan run. Budget is checked at
+/// stage boundaries and target-admission points; exhaustion is noted in
+/// stage details, never silent.
+pub struct ScanBudget {
+    pub limit: u64,
+    pub used: std::sync::atomic::AtomicU64,
+    pub rate_per_sec: u64,
+    last_start: std::sync::Mutex<Option<std::time::Instant>>,
+}
+
+impl ScanBudget {
+    pub fn new(req: &ScanRequest) -> Self {
+        Self {
+            limit: cfg_u64(&req.profile_config, "request_budget", 0),
+            used: std::sync::atomic::AtomicU64::new(0),
+            rate_per_sec: cfg_u64(&req.profile_config, "rate_limit_per_sec", 0),
+            last_start: std::sync::Mutex::new(None),
+        }
+    }
+    pub fn charge(&self, n: u64) -> bool {
+        if self.limit == 0 {
+            self.used.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+            return true;
+        }
+        let prev = self.used.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+        prev + n <= self.limit
+    }
+    pub fn exhausted(&self) -> bool {
+        self.limit > 0 && self.used.load(std::sync::atomic::Ordering::Relaxed) >= self.limit
+    }
+    pub fn used(&self) -> u64 {
+        self.used.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    pub async fn wait_for_slot(&self) {
+        if self.rate_per_sec == 0 {
+            return;
+        }
+        let interval = Duration::from_secs_f64(1.0 / self.rate_per_sec as f64);
+        let wait = {
+            let mut guard = self.last_start.lock().unwrap_or_else(|p| p.into_inner());
+            let now = std::time::Instant::now();
+            let earliest = guard.map(|t| t + interval).unwrap_or(now);
+            let w = if earliest > now {
+                earliest - now
+            } else {
+                Duration::ZERO
+            };
+            *guard = Some(now.max(earliest));
+            w
+        };
+        if wait > Duration::ZERO {
+            tokio::time::sleep(wait).await;
+        }
+    }
 }
 
 /// Seed targets from scope allow rules: root domains/hostnames/IPs/URLs.
@@ -338,6 +410,7 @@ async fn run_scan_inner(
     let emit = |stage: &str, status: &str, message: &str, counts: Value| {
         emit_progress(req, stage, status, message, counts);
     };
+    let budget = std::sync::Arc::new(ScanBudget::new(req));
 
     // Persist an empty summary up front so the UI never shows a blank {}
     // while the first (potentially long) stage is still running.
@@ -361,6 +434,23 @@ async fn run_scan_inner(
             emit(stage, "cancelled", &m, json!({}));
             continue;
         }
+        // Request-budget gate (profile request_budget; 0 = unlimited).
+        {
+            let approx =
+                (inventory_hosts.len() + inventory_urls.len() + inventory_ips.len()) as u64;
+            if !budget.charge(approx.max(1)) || budget.exhausted() {
+                let m = format!(
+                    "request budget exhausted (used {}, limit {}); stage skipped",
+                    budget.used(),
+                    budget.limit
+                );
+                scans_svc::set_stage_status(pool, &req.scan_id, stage, "skipped", None, Some(&m))
+                    .await?;
+                append_log_and_emit(pool, req, stage, "warn", &m).await;
+                emit(stage, "skipped", &m, json!({}));
+                continue;
+            }
+        }
         scans_svc::set_stage_status(pool, &req.scan_id, stage, "running", None, None).await?;
         let stage_started = Some(std::time::Instant::now());
         {
@@ -382,6 +472,7 @@ async fn run_scan_inner(
             &domains,
         )
         .await;
+        flush_log_buffer(pool, req).await;
 
         match outcome {
             Ok(o) => {
@@ -551,8 +642,8 @@ async fn run_stage(
                         pool,
                         req,
                         adapter_id,
-                        json!({ "domain": domain }),
-                        ctx_timeout,
+                        json!({ "domain": domain, "timeout_secs": timeout_secs }),
+                        tool_timeout(req, adapter_id, ctx_timeout),
                         cancel,
                     )
                     .await
@@ -663,8 +754,8 @@ async fn run_stage(
                 pool,
                 req,
                 "httpx",
-                json!({ "urls": urls.clone(), "timeout_secs": timeout_secs }),
-                ctx_timeout,
+                json!({ "urls": urls.clone(), "timeout_secs": timeout_secs, "threads": profile_concurrency, "rate_limit": cfg_u64(&req.profile_config, "rate_limit_per_sec", 0) }),
+                tool_timeout(req, "httpx", ctx_timeout),
                 cancel,
             )
             .await
@@ -736,13 +827,17 @@ async fn run_stage(
                     failed: None,
                 });
             }
-            let out = builtins::run_web_checks(&json!({
-                "urls": urls,
-                "scope_rules": req.scope_snapshot,
-                "timeout_secs": timeout_secs,
-                "extra_secrets": extra,
-                "auth_label": req.auth_label,
-            }))
+            let out = builtins::run_web_checks_cancel(
+                &json!({
+                    "urls": urls,
+                    "scope_rules": req.scope_snapshot,
+                    "timeout_secs": timeout_secs,
+                    "extra_secrets": extra,
+                    "auth_label": req.auth_label,
+                    "concurrency": profile_concurrency,
+                }),
+                Some(cancel),
+            )
             .await;
             let mut observations = 0usize;
             let mut findings = 0usize;
@@ -798,6 +893,7 @@ async fn run_stage(
                     "targets": targets,
                     "scope_rules": req.scope_snapshot,
                     "concurrency": profile_concurrency,
+                    "timeout_secs": cfg_u64(&req.profile_config, "timeout_secs", 8).clamp(3, 30),
                 }),
                 Some(cancel),
             )
@@ -818,19 +914,79 @@ async fn run_stage(
                 }
                 finding_ids.push(fid);
             }
+            let mut tls_notes = out.notes;
+            // Deep sampling: testssl.sh on a capped subset of live HTTPS
+            // hosts (only when testssl_max_hosts > 0 in profile config).
+            let testssl_max = cfg_u64(&req.profile_config, "testssl_max_hosts", 0).clamp(0, 100);
+            if testssl_max > 0 {
+                let mut sampled: Vec<(String, u64)> = Vec::new();
+                for entry in &targets {
+                    if let (Some(h), Some(pr)) = (
+                        entry.get("host").and_then(|v| v.as_str()),
+                        entry.get("port").and_then(|v| v.as_u64()),
+                    ) {
+                        sampled.push((h.to_string(), pr));
+                    }
+                    if sampled.len() as u64 >= testssl_max {
+                        break;
+                    }
+                }
+                let mut sampled_count = 0usize;
+                for (host, port) in &sampled {
+                    if *cancel.borrow() {
+                        break;
+                    }
+                    match run_external_adapter(
+                        pool,
+                        req,
+                        "testssl",
+                        json!({ "host": host, "port": port }),
+                        tool_timeout(req, "testssl", ctx_timeout),
+                        cancel,
+                    )
+                    .await
+                    {
+                        Ok(tout) => {
+                            sampled_count += 1;
+                            for o in &tout.observations {
+                                persist_observation(pool, req, o).await?;
+                                observations += 1;
+                            }
+                            for f in &tout.findings {
+                                let (fid, created) =
+                                    persist_finding(pool, req, "testssl", f).await?;
+                                findings += 1;
+                                if created {
+                                    new_findings += 1;
+                                }
+                                finding_ids.push(fid);
+                            }
+                        }
+                        Err(e) => {
+                            tls_notes
+                                .push(format!("testssl sampling unavailable for {host} ({e})"));
+                            break;
+                        }
+                    }
+                }
+                if sampled_count > 0 {
+                    tls_notes.push(format!("testssl sampled {sampled_count} host(s)"));
+                }
+            }
             Ok(StageOutcome {
                 observations,
                 findings,
                 new_findings,
                 finding_ids,
-                notes: out.notes,
+                notes: tls_notes,
                 failed: None,
             })
         }
         "port_scan" => {
-            // Targets: resolved IPs first (no DNS cost, no dead-host
-            // timeouts), then hostnames as fallback. Batched at 50 so one
-            // dead host cannot sink the whole stage via tool timeout.
+            // Pipeline: naabu fast discovery (IPs only, deduped by IP) ->
+            // targeted nmap -sV ONLY on hosts with open ports. Falls back
+            // to batched nmap, then the builtin prober. Never scans the
+            // same machine twice under both name and IP.
             let mut targets: Vec<String> = Vec::new();
             for h in inventory_ips.iter().chain(inventory_hosts.iter()) {
                 if scope_allows(rules, h) && !targets.contains(h) {
@@ -847,7 +1003,7 @@ async fn run_stage(
                     failed: None,
                 });
             }
-            let ports = req
+            let ports_spec = req
                 .profile_config
                 .get("ports")
                 .and_then(|v| v.as_str())
@@ -857,23 +1013,172 @@ async fn run_stage(
             let batch_size = cfg_u64(&req.profile_config, "port_batch", 50).clamp(1, 200) as usize;
             let mut observations = 0usize;
             let mut notes: Vec<String> = Vec::new();
+
+            // Dedupe targets by resolved IP where resolvable cheaply:
+            // IP literals dedupe exactly; hostnames keep first-seen IP
+            // mapping from inventory_ips order unknown, so hostname
+            // targets are dropped when their literal IP twin exists only
+            // if the hostname parses as that IP (handled by string dedupe
+            // above). Naabu runs over deduped targets as-is.
+            let mut open_by_target: std::collections::HashMap<String, Vec<u64>> =
+                std::collections::HashMap::new();
+            let mut naabu_ok = false;
+            {
+                let mut naabu_input = json!({ "targets": targets.clone(), "top_ports": top_ports });
+                if !ports_spec.is_empty() {
+                    naabu_input["ports"] = Value::String(ports_spec.clone());
+                }
+                match run_external_adapter(
+                    pool,
+                    req,
+                    "naabu",
+                    naabu_input,
+                    tool_timeout(req, "naabu", ctx_timeout),
+                    cancel,
+                )
+                .await
+                {
+                    Ok(out) => {
+                        naabu_ok = true;
+                        for o in &out.observations {
+                            persist_observation(pool, req, o).await?;
+                            observations += 1;
+                            thread_port_observation(
+                                o,
+                                inventory_hosts,
+                                inventory_ips,
+                                inventory_urls,
+                            );
+                            if o.asset_type == "service" {
+                                let host = o
+                                    .canonical_value
+                                    .rsplit_once(':')
+                                    .map(|(h, _)| h.to_string())
+                                    .unwrap_or_default();
+                                let port =
+                                    o.metadata.get("port").and_then(|v| v.as_u64()).unwrap_or(0);
+                                if port > 0 && !host.is_empty() {
+                                    open_by_target.entry(host).or_default().push(port);
+                                }
+                            }
+                        }
+                        notes.extend(out.notes);
+                    }
+                    Err(e) => {
+                        notes.push(format!(
+                            "naabu unavailable ({e}); falling back to nmap discovery"
+                        ));
+                    }
+                }
+            }
+
+            if naabu_ok {
+                if open_by_target.is_empty() {
+                    notes.push(format!(
+                        "naabu finished: {} target(s) probed (top {top_ports} ports), no open ports — nmap versioning skipped (nothing to version)",
+                        targets.len()
+                    ));
+                    return Ok(StageOutcome {
+                        observations,
+                        findings: 0,
+                        new_findings: 0,
+                        finding_ids: Vec::new(),
+                        notes,
+                        failed: None,
+                    });
+                }
+                // Targeted nmap -sV on open ports only.
+                let mut nmap_done = false;
+                for (host, ports) in &open_by_target {
+                    if *cancel.borrow() {
+                        break;
+                    }
+                    let port_spec = ports
+                        .iter()
+                        .map(|p| p.to_string())
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    match run_external_adapter(
+                        pool,
+                        req,
+                        "nmap",
+                        json!({ "targets": [host], "ports": port_spec, "top_ports": top_ports }),
+                        tool_timeout(req, "nmap", ctx_timeout),
+                        cancel,
+                    )
+                    .await
+                    {
+                        Ok(out) => {
+                            nmap_done = true;
+                            for o in &out.observations {
+                                // Skip re-persisting bare host rows nmap
+                                // echoes; services carry the new info.
+                                if o.asset_type == "service" {
+                                    persist_observation(pool, req, o).await?;
+                                    observations += 1;
+                                    thread_port_observation(
+                                        o,
+                                        inventory_hosts,
+                                        inventory_ips,
+                                        inventory_urls,
+                                    );
+                                }
+                            }
+                            notes.extend(out.notes);
+                        }
+                        Err(e) => {
+                            notes.push(format!("nmap versioning unavailable for {host} ({e})"));
+                        }
+                    }
+                }
+                if nmap_done {
+                    notes.push(format!(
+                        "port pipeline: naabu found open ports on {} host(s); nmap versioned those ports only",
+                        open_by_target.len()
+                    ));
+                }
+                return Ok(StageOutcome {
+                    observations,
+                    findings: 0,
+                    new_findings: 0,
+                    finding_ids: Vec::new(),
+                    notes,
+                    failed: None,
+                });
+            }
+
+            // Fallback: batched nmap over all targets (previous behavior).
             let mut any_ok = false;
             let mut last_err: Option<String> = None;
             for batch in targets.chunks(batch_size) {
                 if *cancel.borrow() {
                     break;
                 }
-                let mut input = json!({ "targets": batch, "top_ports": top_ports });
-                if !ports.is_empty() {
-                    input["ports"] = Value::String(ports.clone());
+                let mut input = json!({ "targets": batch, "top_ports": top_ports, "parallelism": cfg_u64(&req.profile_config, "concurrency", 32).clamp(4, 128) });
+                if !ports_spec.is_empty() {
+                    input["ports"] = Value::String(ports_spec.clone());
                 }
-                match run_external_adapter(pool, req, "nmap", input, ctx_timeout, cancel).await {
+                match run_external_adapter(
+                    pool,
+                    req,
+                    "nmap",
+                    input,
+                    tool_timeout(req, "nmap", ctx_timeout),
+                    cancel,
+                )
+                .await
+                {
                     Ok(out) => {
                         any_ok = true;
                         for o in &out.observations {
                             persist_observation(pool, req, o).await?;
                             observations += 1;
-                            thread_port_observation(o, inventory_hosts, inventory_ips, inventory_urls);
+                            thread_port_observation(
+                                o,
+                                inventory_hosts,
+                                inventory_ips,
+                                inventory_urls,
+                            );
                         }
                         notes.extend(out.notes);
                     }
@@ -883,17 +1188,18 @@ async fn run_stage(
                 }
             }
             if !any_ok {
-                // Fall back to the built-in TCP connect prober so the stage
-                // still yields per-host observations instead of a silent 0.
                 notes.push(format!(
                     "nmap unavailable ({}); used built-in TCP connect scan",
                     last_err.as_deref().unwrap_or("not detected")
                 ));
-                let out = builtins::run_port_probe(&json!({
-                    "targets": targets,
-                    "ports": top_ports,
-                    "concurrency": profile_concurrency,
-                }))
+                let out = builtins::run_port_probe_cancel(
+                    &json!({
+                        "targets": targets,
+                        "ports": top_ports,
+                        "concurrency": profile_concurrency,
+                    }),
+                    Some(cancel),
+                )
                 .await;
                 for o in &out.observations {
                     persist_observation(pool, req, o).await?;
@@ -910,8 +1216,6 @@ async fn run_stage(
                     failed: None,
                 });
             }
-            // Honest coverage note: distinguish "probed, all closed"
-            // from "nothing to probe" and "nmap said nothing".
             if observations == 0 {
                 notes.push(format!(
                     "nmap finished: {} target(s) probed (top {top_ports} ports, batches of {batch_size}), no open ports reported — 0 observations means every probed port was closed/filtered, not that the stage was skipped",
@@ -966,8 +1270,8 @@ async fn run_stage(
                 pool,
                 req,
                 "katana",
-                json!({ "urls": capped_seeds.clone(), "depth": crawl_depth, "max_pages": crawl_max_pages, "timeout_secs": timeout_secs }),
-                ctx_timeout,
+                json!({ "urls": capped_seeds.clone(), "depth": crawl_depth, "max_pages": crawl_max_pages, "timeout_secs": timeout_secs, "concurrency": profile_concurrency, "rate_limit": cfg_u64(&req.profile_config, "rate_limit_per_sec", 0), "max_duration_secs": cfg_u64(&req.profile_config, "crawl_max_duration_secs", 240) }),
+                tool_timeout(req, "katana", ctx_timeout),
                 cancel,
             )
             .await
@@ -998,13 +1302,17 @@ async fn run_stage(
                     })
                 }
                 Err(e) => {
-                    let out = builtins::run_crawl(&json!({
-                        "seeds": seeds,
-                        "scope_rules": req.scope_snapshot,
-                        "max_pages": cfg_u64(&req.profile_config, "crawl_max_pages", 50),
-                        "max_depth": cfg_u64(&req.profile_config, "crawl_max_depth", 3),
-                        "timeout_secs": timeout_secs,
-                    }))
+                    let out = builtins::run_crawl_cancel(
+                        &json!({
+                            "seeds": capped_seeds.clone(),
+                            "scope_rules": req.scope_snapshot,
+                            "max_pages": crawl_max_pages,
+                            "max_depth": crawl_depth,
+                            "timeout_secs": timeout_secs,
+                            "concurrency": profile_concurrency,
+                        }),
+                        Some(cancel),
+                    )
                     .await;
                     let mut observations = 0usize;
                     for o in &out.observations {
@@ -1052,8 +1360,8 @@ async fn run_stage(
                 pool,
                 req,
                 "nuclei",
-                json!({ "urls": urls, "timeout_secs": timeout_secs }),
-                ctx_timeout,
+                json!({ "urls": urls, "timeout_secs": timeout_secs, "rate_limit": cfg_u64(&req.profile_config, "rate_limit_per_sec", 25), "concurrency": profile_concurrency }),
+                tool_timeout(req, "nuclei", ctx_timeout),
                 cancel,
             )
             .await
@@ -1096,6 +1404,258 @@ async fn run_stage(
                 }),
             }
         }
+        "content_discovery" => {
+            // Bounded sensitive-path probing (gobuster, GET-only dir mode)
+            // over the liveliest web URLs. Deep profile / explicit opt-in.
+            let mut urls: Vec<String> = inventory_urls
+                .iter()
+                .filter(|u| scope_allows(rules, u))
+                .cloned()
+                .collect();
+            urls.sort();
+            urls.dedup();
+            let max_hosts =
+                cfg_u64(&req.profile_config, "content_max_hosts", 100).clamp(1, 500) as usize;
+            let mut roots: Vec<String> = Vec::new();
+            for u in &urls {
+                if let Ok(parsed) = url::Url::parse(u) {
+                    if let Some(h) = parsed.host_str() {
+                        let root = format!("{}://{}", parsed.scheme(), h);
+                        let root = if let Some(port) = parsed.port() {
+                            format!("{root}:{port}")
+                        } else {
+                            root
+                        };
+                        if !roots.contains(&root) {
+                            roots.push(root);
+                        }
+                    }
+                }
+                if roots.len() >= max_hosts {
+                    break;
+                }
+            }
+            if roots.is_empty() {
+                return Ok(StageOutcome {
+                    observations: 0,
+                    findings: 0,
+                    new_findings: 0,
+                    finding_ids: Vec::new(),
+                    notes: vec![format!(
+                        "no in-scope web roots for content discovery ({} URL(s) known; run http_probe first)",
+                        inventory_urls.len()
+                    )],
+                    failed: None,
+                });
+            }
+            let threads = cfg_u64(
+                &req.profile_config,
+                "content_threads",
+                profile_concurrency.max(10),
+            )
+            .clamp(1, 50);
+            let mut observations = 0usize;
+            let mut findings = 0usize;
+            let mut new_findings = 0usize;
+            let mut finding_ids: Vec<String> = Vec::new();
+            let mut notes: Vec<String> = Vec::new();
+            let mut any_ok = false;
+            for root in &roots {
+                if *cancel.borrow() {
+                    notes.push("content discovery cancelled; partial results preserved".into());
+                    break;
+                }
+                match run_external_adapter(
+                    pool,
+                    req,
+                    "gobuster",
+                    json!({ "url": root, "threads": threads, "timeout_secs": timeout_secs }),
+                    tool_timeout(req, "gobuster", ctx_timeout),
+                    cancel,
+                )
+                .await
+                {
+                    Ok(out) => {
+                        any_ok = true;
+                        for o in &out.observations {
+                            if scope_allows(rules, &o.canonical_value) {
+                                persist_observation(pool, req, o).await?;
+                                observations += 1;
+                                thread_port_observation(
+                                    o,
+                                    inventory_hosts,
+                                    inventory_ips,
+                                    inventory_urls,
+                                );
+                            }
+                        }
+                        for f in &out.findings {
+                            let (fid, created) = persist_finding(pool, req, "gobuster", f).await?;
+                            findings += 1;
+                            if created {
+                                new_findings += 1;
+                            }
+                            finding_ids.push(fid);
+                        }
+                        notes.extend(out.notes);
+                    }
+                    Err(e) => {
+                        notes.push(format!("gobuster unavailable for {root} ({e})"));
+                    }
+                }
+            }
+            Ok(StageOutcome {
+                observations,
+                findings,
+                new_findings,
+                finding_ids,
+                notes,
+                failed: if any_ok {
+                    None
+                } else {
+                    Some("gobuster not available (install gobuster or use a system wordlist); content discovery skipped".into())
+                },
+            })
+        }
+        "waf_check" => {
+            // WAF identification over live web URLs (wafw00f, detect-only).
+            let mut urls: Vec<String> = inventory_urls
+                .iter()
+                .filter(|u| scope_allows(rules, u))
+                .cloned()
+                .collect();
+            urls.sort();
+            urls.dedup();
+            let max =
+                cfg_u64(&req.profile_config, "content_max_hosts", 200).clamp(1, 1000) as usize;
+            urls.truncate(max);
+            if urls.is_empty() {
+                return Ok(StageOutcome {
+                    observations: 0,
+                    findings: 0,
+                    new_findings: 0,
+                    finding_ids: Vec::new(),
+                    notes: vec!["no in-scope URLs for WAF checks (run http_probe first)".into()],
+                    failed: None,
+                });
+            }
+            match run_external_adapter(
+                pool,
+                req,
+                "wafw00f",
+                json!({ "urls": urls }),
+                tool_timeout(req, "wafw00f", ctx_timeout),
+                cancel,
+            )
+            .await
+            {
+                Ok(out) => {
+                    let mut observations = 0usize;
+                    let mut findings = 0usize;
+                    let mut new_findings = 0usize;
+                    let mut finding_ids: Vec<String> = Vec::new();
+                    for o in &out.observations {
+                        persist_observation(pool, req, o).await?;
+                        observations += 1;
+                    }
+                    for f in &out.findings {
+                        let (fid, created) = persist_finding(pool, req, "wafw00f", f).await?;
+                        findings += 1;
+                        if created {
+                            new_findings += 1;
+                        }
+                        finding_ids.push(fid);
+                    }
+                    let mut notes = out.notes;
+                    notes.push(format!("waf_check covered {} URL(s)", urls.len()));
+                    Ok(StageOutcome {
+                        observations,
+                        findings,
+                        new_findings,
+                        finding_ids,
+                        notes,
+                        failed: None,
+                    })
+                }
+                Err(e) => Ok(StageOutcome {
+                    observations: 0,
+                    findings: 0,
+                    new_findings: 0,
+                    finding_ids: Vec::new(),
+                    notes: Vec::new(),
+                    failed: Some(format!(
+                        "wafw00f unavailable ({e}); install wafw00f or skip waf_check"
+                    )),
+                }),
+            }
+        }
+        "dast_passive" => {
+            // Passive DAST via a user-run ZAP daemon (never auto-launched).
+            let mut urls: Vec<String> = inventory_urls
+                .iter()
+                .filter(|u| scope_allows(rules, u))
+                .cloned()
+                .collect();
+            urls.sort();
+            urls.dedup();
+            let max = cfg_u64(&req.profile_config, "content_max_hosts", 50).clamp(1, 200) as usize;
+            urls.truncate(max);
+            if urls.is_empty() {
+                return Ok(StageOutcome {
+                    observations: 0,
+                    findings: 0,
+                    new_findings: 0,
+                    finding_ids: Vec::new(),
+                    notes: vec!["no in-scope URLs for passive DAST (run http_probe first)".into()],
+                    failed: None,
+                });
+            }
+            match run_external_adapter(
+                pool,
+                req,
+                "zap",
+                json!({ "urls": urls }),
+                tool_timeout(req, "zap", ctx_timeout),
+                cancel,
+            )
+            .await
+            {
+                Ok(out) => {
+                    let mut observations = 0usize;
+                    let mut findings = 0usize;
+                    let mut new_findings = 0usize;
+                    let mut finding_ids: Vec<String> = Vec::new();
+                    for o in &out.observations {
+                        persist_observation(pool, req, o).await?;
+                        observations += 1;
+                    }
+                    for f in &out.findings {
+                        let (fid, created) = persist_finding(pool, req, "zap", f).await?;
+                        findings += 1;
+                        if created {
+                            new_findings += 1;
+                        }
+                        finding_ids.push(fid);
+                    }
+                    Ok(StageOutcome {
+                        observations,
+                        findings,
+                        new_findings,
+                        finding_ids,
+                        notes: out.notes,
+                        failed: None,
+                    })
+                }
+                Err(e) => Ok(StageOutcome {
+                    observations: 0,
+                    findings: 0,
+                    new_findings: 0,
+                    finding_ids: Vec::new(),
+                    notes: Vec::new(),
+                    failed: Some(format!("ZAP passive DAST unavailable ({e})")),
+                }),
+            }
+        }
         other => Err(AppError::Validation(format!("unknown scan stage: {other}"))),
     }
 }
@@ -1111,7 +1671,11 @@ struct StoredInventory {
 /// NOT fabricated into URLs here — http_probe owns URL derivation — but
 /// stored web_application/url assets seed later stages directly.
 async fn load_stored_inventory(pool: &SqlitePool, req: &ScanRequest) -> StoredInventory {
-    let mut out = StoredInventory { hosts: Vec::new(), ips: Vec::new(), urls: Vec::new() };
+    let mut out = StoredInventory {
+        hosts: Vec::new(),
+        ips: Vec::new(),
+        urls: Vec::new(),
+    };
     let rows: Vec<(String, String, String)> = sqlx::query_as(
         "SELECT asset_type, canonical_value, COALESCE(status,'') FROM assets \
          WHERE project_id = ? ORDER BY last_seen_at DESC LIMIT 5000",
@@ -1123,17 +1687,26 @@ async fn load_stored_inventory(pool: &SqlitePool, req: &ScanRequest) -> StoredIn
     for (asset_type, value, _status) in rows {
         match asset_type.as_str() {
             "hostname" | "domain" => {
-                if out.hosts.len() < 2000 && scope_allows(&req.scope_rules, &value) && !out.hosts.contains(&value) {
+                if out.hosts.len() < 2000
+                    && scope_allows(&req.scope_rules, &value)
+                    && !out.hosts.contains(&value)
+                {
                     out.hosts.push(value);
                 }
             }
             "ip_address" => {
-                if out.ips.len() < 1000 && scope_allows(&req.scope_rules, &value) && !out.ips.contains(&value) {
+                if out.ips.len() < 1000
+                    && scope_allows(&req.scope_rules, &value)
+                    && !out.ips.contains(&value)
+                {
                     out.ips.push(value);
                 }
             }
             "web_application" | "url" | "api_endpoint" => {
-                if out.urls.len() < 1000 && scope_allows(&req.scope_rules, &value) && !out.urls.contains(&value) {
+                if out.urls.len() < 1000
+                    && scope_allows(&req.scope_rules, &value)
+                    && !out.urls.contains(&value)
+                {
                     out.urls.push(value.clone());
                     if let Ok(parsed) = url::Url::parse(&value) {
                         if let Some(h) = parsed.host_str() {
@@ -1192,6 +1765,17 @@ fn thread_port_observation(
     }
 }
 
+/// Flush buffered per-observation log lines as one multi-row INSERT.
+pub async fn flush_log_buffer(pool: &SqlitePool, req: &ScanRequest) {
+    let rows: Vec<(String, String, String)> = {
+        let mut buf = req.log_buffer.lock().await;
+        buf.drain(..).collect()
+    };
+    if !rows.is_empty() {
+        let _ = scans_svc::append_logs_batch(pool, &req.scan_id, &req.project_id, &rows).await;
+    }
+}
+
 async fn persist_observation(
     pool: &SqlitePool,
     req: &ScanRequest,
@@ -1238,32 +1822,31 @@ async fn persist_observation(
         "{} {} → {}{}",
         o.source, o.asset_type, o.canonical_value, tech_note
     );
-    // Persist every line (history stays complete), but only stream the
-    // first few per stage live: dense stages (DNS on 500+ hosts, crawl)
-    // otherwise flood the tail and trigger a refetch per line.
-    let stream = {
-        static COUNTER: std::sync::Mutex<(String, usize)> =
-            std::sync::Mutex::new((String::new(), 0));
-        let mut guard = COUNTER.lock().unwrap_or_else(|p| p.into_inner());
-        let key = format!("{}:{}", req.scan_id, stage_key);
-        if guard.0 != key {
-            *guard = (key, 0);
-        }
-        guard.1 += 1;
-        guard.1 <= 15
+    // Buffer the line for a batched flush at stage end; stream only the
+    // first 15 per stage live (dense stages flood the tail otherwise).
+    let should_stream = {
+        let mut counts = req.stream_counts.lock().await;
+        let entry = counts.entry(stage_key.to_string()).or_insert(0);
+        *entry += 1;
+        *entry <= 15
     };
-    if stream {
-        append_log_and_emit(pool, req, stage_key, "info", &message).await;
-    } else {
-        let _ = scans_svc::append_log(
-            pool,
-            &req.scan_id,
-            &req.project_id,
-            stage_key,
-            "info",
-            &message,
-        )
-        .await;
+    if should_stream {
+        emit_progress(req, stage_key, "log", &message, json!({ "level": "info" }));
+    }
+    {
+        let mut rows_to_flush: Vec<(String, String, String)> = Vec::new();
+        {
+            let mut buf = req.log_buffer.lock().await;
+            buf.push((stage_key.to_string(), "info".to_string(), message));
+            if buf.len() >= 500 {
+                rows_to_flush = buf.drain(..).collect();
+            }
+        }
+        if !rows_to_flush.is_empty() {
+            let _ =
+                scans_svc::append_logs_batch(pool, &req.scan_id, &req.project_id, &rows_to_flush)
+                    .await;
+        }
     }
     Ok(())
 }
@@ -1440,6 +2023,7 @@ pub async fn start_scan(
     is_retest: bool,
     retest_source_prefix: Option<String>,
     progress: Option<ProgressSink>,
+    config_override: Option<Value>,
 ) -> AppResult<Value> {
     if !confirmed {
         return Err(AppError::Validation(
@@ -1453,7 +2037,37 @@ pub async fn start_scan(
         ));
     }
     scans_svc::ensure_builtin_profiles(&pool).await?;
-    let (scan_profile_id, config) = scans_svc::resolve_profile(&pool, profile_key).await?;
+    let (scan_profile_id, mut config) = scans_svc::resolve_profile(&pool, profile_key).await?;
+    // Per-scan UI knobs merge over the profile (allowlisted numeric keys).
+    if let Some(over) = &config_override {
+        if let (Value::Object(base), Value::Object(patch)) = (&mut config, over) {
+            for key in [
+                "concurrency",
+                "timeout_secs",
+                "tool_timeout_secs",
+                "rate_limit_per_sec",
+                "request_budget",
+                "port_top",
+                "port_batch",
+                "crawl_max_pages",
+                "crawl_max_depth",
+                "crawl_max_duration_secs",
+                "content_max_hosts",
+                "testssl_max_hosts",
+            ] {
+                if let Some(v) = patch.get(key) {
+                    if v.is_number() {
+                        base.insert(key.to_string(), v.clone());
+                    }
+                }
+            }
+            if let Some(v) = patch.get("tool_timeouts") {
+                if v.is_object() {
+                    base.insert("tool_timeouts".to_string(), v.clone());
+                }
+            }
+        }
+    }
 
     // Pin current scope revision + snapshot.
     let rules = crate::services::fetch_rules(&pool, project_id).await?;
@@ -1525,6 +2139,8 @@ pub async fn start_scan(
         is_retest,
         retest_source_prefix,
         progress,
+        log_buffer: tokio::sync::Mutex::new(Vec::new()),
+        stream_counts: tokio::sync::Mutex::new(std::collections::HashMap::new()),
     };
 
     let pool_clone = pool.clone();

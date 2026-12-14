@@ -556,6 +556,8 @@ pub struct StartScanInput {
     pub is_retest: bool,
     #[serde(default)]
     pub retest_source_prefix: Option<String>,
+    #[serde(default)]
+    pub config: Option<serde_json::Value>,
 }
 
 #[tauri::command]
@@ -677,6 +679,7 @@ pub async fn start_scan_cmd(
             input.is_retest,
             input.retest_source_prefix.clone(),
             Some(sink),
+            input.config.clone(),
         )
         .await,
     )
@@ -973,6 +976,7 @@ pub async fn retest_finding_cmd(
             true,
             None,
             Some(sink),
+            None,
         )
         .await,
     )

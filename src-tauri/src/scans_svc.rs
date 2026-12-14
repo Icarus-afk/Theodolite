@@ -54,6 +54,21 @@ pub fn builtin_profiles() -> Vec<(String, Value)> {
             }),
         ),
         (
+            "deep".into(),
+            json!({
+                "label": "Deep Assessment (opt-in, slower)",
+                "stages": ["subdomain_passive", "dns_resolve", "http_probe", "web_checks", "tls_inspect", "port_scan", "crawl", "template_checks", "content_discovery", "waf_check", "dast_passive"],
+                "concurrency": 12, "rate_limit_per_sec": 15, "timeout_secs": 25,
+                "request_budget": 60000,
+                "tool_timeout_secs": 600,
+                "crawl_max_pages": 500, "crawl_max_depth": 3, "crawl_max_duration_secs": 300,
+                "port_top": 200, "port_batch": 50,
+                "content_max_hosts": 100, "content_threads": 20,
+                "testssl_max_hosts": 25,
+                "tool_timeouts": { "nuclei": 300, "katana": 300, "nmap": 300 }
+            }),
+        ),
+        (
             "custom".into(),
             json!({
                 "label": "Custom Assessment",
@@ -75,6 +90,9 @@ pub const ALL_STAGES: &[&str] = &[
     "port_scan",
     "crawl",
     "template_checks",
+    "content_discovery",
+    "waf_check",
+    "dast_passive",
 ];
 
 pub fn validate_stages(stages: &[String]) -> AppResult<()> {
@@ -160,6 +178,39 @@ pub async fn ensure_builtin_profiles(pool: &SqlitePool) -> AppResult<()> {
             .bind(&now)
             .execute(pool)
             .await?;
+        } else {
+            // Merge additive keys (timeouts/budgets/caps) into the stored
+            // builtin config so existing DBs pick up new defaults without
+            // clobbering stage lists or labels users may have edited.
+            let row: Option<String> = sqlx::query_scalar(
+                "SELECT config FROM scan_profiles WHERE project_id IS NULL AND name = ?",
+            )
+            .bind(&key)
+            .fetch_optional(pool)
+            .await?;
+            if let Some(raw) = row {
+                let mut stored: Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!({}));
+                let mut changed = false;
+                if let (Value::Object(base), Value::Object(fresh)) = (&mut stored, &cfg) {
+                    for (k, v) in fresh {
+                        if !base.contains_key(k) {
+                            base.insert(k.clone(), v.clone());
+                            changed = true;
+                        }
+                    }
+                }
+                if changed {
+                    sqlx::query(
+                        "UPDATE scan_profiles SET config = ?, updated_at = ? \
+                         WHERE project_id IS NULL AND name = ?",
+                    )
+                    .bind(stored.to_string())
+                    .bind(&now)
+                    .bind(&key)
+                    .execute(pool)
+                    .await?;
+                }
+            }
         }
     }
     Ok(())
@@ -538,6 +589,47 @@ pub async fn append_log(
     .bind(now_iso())
     .execute(pool)
     .await?;
+    Ok(())
+}
+
+/// Batched log flush: one multi-row INSERT for a whole stage's lines.
+pub async fn append_logs_batch(
+    pool: &SqlitePool,
+    scan_id: &str,
+    project_id: &str,
+    rows: &[(String, String, String)],
+) -> AppResult<()> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let now = now_iso();
+    // Build VALUES (?, ?, ?, ?, ?, ?, ?), ... with bound params (sqlite
+    // variable limit is generous; stage batches are a few hundred rows).
+    let mut sql = String::from(
+        "INSERT INTO scan_logs (id, scan_id, project_id, stage_key, level, message, created_at) VALUES ",
+    );
+    for (i, _) in rows.iter().enumerate() {
+        if i > 0 {
+            sql.push_str(", ");
+        }
+        sql.push_str("(?, ?, ?, ?, ?, ?, ?)");
+    }
+    let mut q = sqlx::query(sqlx::AssertSqlSafe(sql));
+    for (stage_key, level, message) in rows {
+        let level = match level.as_str() {
+            "debug" | "success" | "warn" | "error" => level.as_str(),
+            _ => "info",
+        };
+        q = q
+            .bind(new_id())
+            .bind(scan_id)
+            .bind(project_id)
+            .bind(stage_key)
+            .bind(level)
+            .bind(message)
+            .bind(&now);
+    }
+    q.execute(pool).await?;
     Ok(())
 }
 

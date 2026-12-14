@@ -313,8 +313,19 @@ pub async fn resolve_host_with(
     hostname: &str,
 ) -> AppResult<DnsResult> {
     let resolver = resolver.clone();
+    let hostname = hostname.to_string();
+    // All record types in parallel (was 7 sequential awaits/host).
+    let (a_r, aaaa_r, cname_r, mx_r, txt_r, ns_r, soa_r) = tokio::join!(
+        resolver.lookup(hostname.clone(), RecordType::A),
+        resolver.lookup(hostname.clone(), RecordType::AAAA),
+        resolver.lookup(hostname.clone(), RecordType::CNAME),
+        resolver.lookup(hostname.clone(), RecordType::MX),
+        resolver.lookup(hostname.clone(), RecordType::TXT),
+        resolver.lookup(hostname.clone(), RecordType::NS),
+        resolver.lookup(hostname.clone(), RecordType::SOA),
+    );
     let mut out = DnsResult {
-        hostname: hostname.to_string(),
+        hostname,
         a: Vec::new(),
         aaaa: Vec::new(),
         cname: None,
@@ -323,29 +334,28 @@ pub async fn resolve_host_with(
         ns: Vec::new(),
         soa: None,
     };
-
-    if let Ok(lookup) = resolver.lookup(hostname, RecordType::A).await {
+    if let Ok(lookup) = a_r {
         for rec in lookup.answers() {
             if let RData::A(a) = &rec.data {
                 out.a.push(a.0.to_string());
             }
         }
     }
-    if let Ok(lookup) = resolver.lookup(hostname, RecordType::AAAA).await {
+    if let Ok(lookup) = aaaa_r {
         for rec in lookup.answers() {
             if let RData::AAAA(a) = &rec.data {
                 out.aaaa.push(a.0.to_string());
             }
         }
     }
-    if let Ok(lookup) = resolver.lookup(hostname, RecordType::CNAME).await {
+    if let Ok(lookup) = cname_r {
         for rec in lookup.answers() {
             if let RData::CNAME(c) = &rec.data {
                 out.cname = Some(c.0.to_string().trim_end_matches('.').to_string());
             }
         }
     }
-    if let Ok(lookup) = resolver.lookup(hostname, RecordType::MX).await {
+    if let Ok(lookup) = mx_r {
         for rec in lookup.answers() {
             if let RData::MX(mx) = &rec.data {
                 out.mx.push(format!(
@@ -356,7 +366,7 @@ pub async fn resolve_host_with(
             }
         }
     }
-    if let Ok(lookup) = resolver.lookup(hostname, RecordType::TXT).await {
+    if let Ok(lookup) = txt_r {
         for rec in lookup.answers() {
             if let RData::TXT(t) = &rec.data {
                 for s in t.txt_data.iter() {
@@ -365,7 +375,7 @@ pub async fn resolve_host_with(
             }
         }
     }
-    if let Ok(lookup) = resolver.lookup(hostname, RecordType::NS).await {
+    if let Ok(lookup) = ns_r {
         for rec in lookup.answers() {
             if let RData::NS(n) = &rec.data {
                 out.ns
@@ -373,7 +383,7 @@ pub async fn resolve_host_with(
             }
         }
     }
-    if let Ok(lookup) = resolver.lookup(hostname, RecordType::SOA).await {
+    if let Ok(lookup) = soa_r {
         for rec in lookup.answers() {
             if let RData::SOA(soa) = &rec.data {
                 out.soa = Some(format!(
@@ -874,13 +884,24 @@ pub mod tls_parse {
 /// (observation only). Returns the end-entity DER when the handshake
 /// completes. This is the reliable path for fact extraction across
 /// rustls versions; `inspect_tls` uses it when available.
-pub async fn fetch_peer_der(host: &str, port: u16, timeout: Duration) -> Option<Vec<u8>> {
+pub struct PeerDer {
+    pub der: Vec<u8>,
+    pub protocol: Option<String>,
+    pub cipher_suite: Option<String>,
+}
+
+pub async fn fetch_peer_der_full(
+    host: &str,
+    port: u16,
+    timeout: Duration,
+) -> Result<PeerDer, String> {
     ensure_crypto_provider();
-    let server_name = ServerName::try_from(host.to_string()).ok()?;
+    let server_name =
+        ServerName::try_from(host.to_string()).map_err(|e| format!("invalid server name: {e}"))?;
     let provider = std::sync::Arc::new(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider());
     let config = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
-        .ok()?
+        .map_err(|e| format!("tls config: {e}"))?
         .dangerous()
         .with_custom_certificate_verifier(std::sync::Arc::new(AcceptAllVerifier))
         .with_no_client_auth();
@@ -888,13 +909,39 @@ pub async fn fetch_peer_der(host: &str, port: u16, timeout: Duration) -> Option<
     let addr = format!("{host}:{port}");
     let stream = tokio::time::timeout(timeout, tokio::net::TcpStream::connect(&addr))
         .await
-        .ok()?
-        .ok()?;
-    let tls_stream = connector.connect(server_name, stream).await.ok()?;
+        .map_err(|_| "tcp connect timed out".to_string())?
+        .map_err(|e| format!("tcp connect failed: {e}"))?;
+    // Handshake MUST be timeout-bounded (was unbounded: hung handshakes
+    // leaked semaphore slots forever).
+    let tls_stream = tokio::time::timeout(timeout, connector.connect(server_name, stream))
+        .await
+        .map_err(|_| "TLS handshake timed out".to_string())?
+        .map_err(|e| format!("TLS handshake failed: {e}"))?;
     let (_io, conn) = tls_stream.get_ref();
-    conn.peer_certificates()
+    let der = conn
+        .peer_certificates()
         .and_then(|certs| certs.first())
         .map(|c| c.as_ref().to_vec())
+        .ok_or_else(|| "no peer certificate presented".to_string())?;
+    let protocol = conn
+        .protocol_version()
+        .map(|v| format!("{v:?}"))
+        .or_else(|| Some("TLS".into()));
+    let cipher_suite = conn
+        .negotiated_cipher_suite()
+        .map(|cs| format!("{:?}", cs.suite()));
+    Ok(PeerDer {
+        der,
+        protocol,
+        cipher_suite,
+    })
+}
+
+pub async fn fetch_peer_der(host: &str, port: u16, timeout: Duration) -> Option<Vec<u8>> {
+    fetch_peer_der_full(host, port, timeout)
+        .await
+        .ok()
+        .map(|p| p.der)
 }
 
 /// Convenience: full TLS inspection = handshake facts + parsed certificate.
@@ -914,34 +961,17 @@ pub async fn inspect_tls_full(host: &str, port: u16, timeout: Duration) -> TlsIn
         signature_algorithm: None,
         error: None,
     };
-    match fetch_peer_der(host, port, timeout).await {
-        Some(der) => {
+    match fetch_peer_der_full(host, port, timeout).await {
+        Ok(peer) => {
             info.present = true;
-            fill_cert_facts(&mut info, &der);
-            info.negotiated_protocol = Some("TLS".into());
+            fill_cert_facts(&mut info, &peer.der);
+            info.negotiated_protocol = peer.protocol;
+            info.cipher_suite = peer.cipher_suite;
             info
         }
-        None => {
-            // Distinguish "TCP failed" from "handshake failed" cheaply.
-            match tokio::time::timeout(
-                Duration::from_secs(5),
-                tokio::net::TcpStream::connect(format!("{host}:{port}")),
-            )
-            .await
-            {
-                Ok(Ok(_)) => {
-                    info.error = Some(
-                        "TLS handshake failed (port may not speak TLS, or requires SNI/ALPN)"
-                            .into(),
-                    );
-                }
-                Ok(Err(e)) => {
-                    info.error = Some(format!("tcp connect failed: {e}"));
-                }
-                Err(_) => {
-                    info.error = Some("tcp connect timed out".into());
-                }
-            }
+        Err(e) => {
+            // Classify from the first attempt's error — no second connect.
+            info.error = Some(e);
             info
         }
     }

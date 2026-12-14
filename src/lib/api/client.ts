@@ -272,6 +272,7 @@ export const startScan = (input: {
   credentialId?: string | null;
   isRetest?: boolean;
   retestSourcePrefix?: string | null;
+  config?: Record<string, unknown> | null;
 }) =>
   call<Record<string, unknown>>("start_scan_cmd", {
     input: {
@@ -283,6 +284,7 @@ export const startScan = (input: {
       credentialId: input.credentialId ?? null,
       isRetest: input.isRetest ?? false,
       retestSourcePrefix: input.retestSourcePrefix ?? null,
+      config: input.config ?? null,
     },
   });
 

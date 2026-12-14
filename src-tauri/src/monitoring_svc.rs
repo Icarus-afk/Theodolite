@@ -698,6 +698,7 @@ pub async fn launch_rule_scan(
         false,
         None,
         None,
+        None,
     )
     .await
     {

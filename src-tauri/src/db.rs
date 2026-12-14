@@ -38,6 +38,16 @@ pub async fn open(path: &Path) -> AppResult<Database> {
         .connect_with(opts)
         .await
         .map_err(|e| AppError::Database(format!("failed to open database: {e}")))?;
+    // Tuning for 10k+ row inventories (defaults assume tiny DBs).
+    for pragma in [
+        "PRAGMA cache_size = -20000",
+        "PRAGMA mmap_size = 268435456",
+        "PRAGMA wal_autocheckpoint = 5000",
+        "PRAGMA journal_size_limit = 67108864",
+        "PRAGMA temp_store = MEMORY",
+    ] {
+        let _ = sqlx::query(pragma).execute(&pool).await;
+    }
 
     sqlx::migrate!("./migrations")
         .run(&pool)

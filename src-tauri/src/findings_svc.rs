@@ -250,7 +250,10 @@ pub async fn ingest_finding(
     .execute(pool)
     .await?;
 
-    // Evidence payloads (already redacted by producers).
+    // Evidence payloads (already redacted by producers). Identical
+    // content re-observed for the same finding is skipped (hash check) —
+    // web_checks clones the same exchange evidence into every finding.
+    let mut seen_hashes: std::collections::HashSet<String> = std::collections::HashSet::new();
     for ev in &nf.evidence {
         let content = ev
             .get("content")
@@ -266,6 +269,22 @@ pub async fn ingest_finding(
             h.update(c.as_bytes());
             hex::encode(h.finalize())
         });
+        if let Some(h) = &hash {
+            if !seen_hashes.insert(h.clone()) {
+                continue;
+            }
+            let exists: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM evidence WHERE finding_id = ? AND content_hash = ?",
+            )
+            .bind(&finding_id)
+            .bind(h)
+            .fetch_one(pool)
+            .await
+            .unwrap_or(0);
+            if exists > 0 {
+                continue;
+            }
+        }
         sqlx::query(
             "INSERT INTO evidence (id, finding_id, asset_id, evidence_type, source_adapter, collected_at, \
              content, content_hash, redaction_metadata, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",

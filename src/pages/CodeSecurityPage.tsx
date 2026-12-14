@@ -66,6 +66,10 @@ export function CodeSecurityPage() {
   const [credOpen, setCredOpen] = useState(false);
   const [pendingDeleteCred, setPendingDeleteCred] = useState<CredentialEntry | null>(null);
 
+  const execReq = useAsync(
+    async () => api.listToolExecutions(null, 20),
+    [],
+  );
   const credsReq = useAsync(
     async () => {
       if (!profileId || !effectiveProjectId) return null;
@@ -238,6 +242,40 @@ export function CodeSecurityPage() {
                 </Button>
               </div>
             </form>
+
+            <section className="panel px-4 py-3" aria-label="Recent code scans">
+              <div className="mb-2 flex items-center justify-between gap-2">
+                <h2 className="text-sm font-semibold">Recent runs</h2>
+                <Button type="button" variant="ghost" size="sm" className="h-7 px-2 text-xs" onClick={() => void execReq.refetch()}>
+                  Refresh
+                </Button>
+              </div>
+              {execReq.loading && !execReq.data ? (
+                <LoadingState label="Loading runs…" />
+              ) : (execReq.data ?? []).length === 0 ? (
+                <p className="text-sm text-muted-foreground">No executions recorded yet. Completed scans appear here.</p>
+              ) : (
+                <ul className="divide-y divide-border/60">
+                  {(execReq.data ?? []).slice(0, 8).map((ex) => (
+                    <li key={ex.id} className="flex flex-wrap items-center gap-2 py-2 text-sm">
+                      <Badge variant="outline" className="font-mono text-[11px]">{ex.adapterId}</Badge>
+                      <span className="text-xs text-muted-foreground">
+                        {ex.durationMs != null ? `${ex.durationMs} ms` : "—"} · {ex.startedAt.slice(0, 16).replace("T", " ")}
+                      </span>
+                      <span className="ml-auto">
+                        {ex.exitCode == null ? (
+                          <Badge variant="secondary">running?</Badge>
+                        ) : ex.exitCode === 0 ? (
+                          <Badge variant="success">ok</Badge>
+                        ) : (
+                          <Badge variant="destructive">exit {ex.exitCode}</Badge>
+                        )}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </section>
 
             <div className="rounded-md border border-dashed px-4 py-3 text-sm text-muted-foreground">
               <p className="flex items-start gap-2">

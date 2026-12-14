@@ -95,8 +95,8 @@ pub async fn upsert_asset(
     let now = now_iso();
     let id = new_id();
 
-    let existing: Option<String> = sqlx::query_scalar(
-        "SELECT id FROM assets WHERE project_id = ? AND asset_type = ? AND canonical_value = ?",
+    let existing: Option<(String, String)> = sqlx::query_as(
+        "SELECT id, metadata FROM assets WHERE project_id = ? AND asset_type = ? AND canonical_value = ?",
     )
     .bind(project_id)
     .bind(&input.asset_type)
@@ -105,13 +105,9 @@ pub async fn upsert_asset(
     .await?;
 
     let asset_id = match existing {
-        Some(existing_id) => {
+        Some((existing_id, old_meta_raw)) => {
             // Merge metadata: shallow-merge new keys over old.
-            let old_meta: Option<String> =
-                sqlx::query_scalar("SELECT metadata FROM assets WHERE id = ?")
-                    .bind(&existing_id)
-                    .fetch_optional(pool)
-                    .await?;
+            let old_meta: Option<String> = Some(old_meta_raw);
             let mut merged: Value = old_meta
                 .and_then(|s| serde_json::from_str::<Value>(&s).ok())
                 .unwrap_or_else(|| json!({}));
@@ -124,18 +120,35 @@ pub async fn upsert_asset(
             } else if !input.metadata.is_null() {
                 merged = input.metadata.clone();
             }
-            sqlx::query(
-                "UPDATE assets SET last_seen_at = ?, status = ?, display_name = COALESCE(?, display_name), \
-                 metadata = ?, updated_at = ? WHERE id = ?",
-            )
-            .bind(&now)
-            .bind(&input.status)
-            .bind(&input.display_name)
-            .bind(merged.to_string())
-            .bind(&now)
-            .bind(&existing_id)
-            .execute(pool)
-            .await?;
+            // Only mention display_name when a value is provided: an
+            // unconditional SET fires the FTS update trigger on every
+            // re-observation even when nothing changed.
+            if input.display_name.is_some() {
+                sqlx::query(
+                    "UPDATE assets SET last_seen_at = ?, status = ?, display_name = ?, \
+                     metadata = ?, updated_at = ? WHERE id = ?",
+                )
+                .bind(&now)
+                .bind(&input.status)
+                .bind(&input.display_name)
+                .bind(merged.to_string())
+                .bind(&now)
+                .bind(&existing_id)
+                .execute(pool)
+                .await?;
+            } else {
+                sqlx::query(
+                    "UPDATE assets SET last_seen_at = ?, status = ?, \
+                     metadata = ?, updated_at = ? WHERE id = ?",
+                )
+                .bind(&now)
+                .bind(&input.status)
+                .bind(merged.to_string())
+                .bind(&now)
+                .bind(&existing_id)
+                .execute(pool)
+                .await?;
+            }
             existing_id
         }
         None => {
@@ -179,9 +192,8 @@ pub async fn upsert_asset(
         if let Ok(other_canonical) = canonicalize(other_type, other_raw) {
             // Best-effort: create the peer asset stub so the relationship is
             // resolvable; failures (e.g. peer invalid) don't sink the scan.
-            let _ = upsert_asset_stub(pool, project_id, other_type, &other_canonical).await;
             if let Ok(Some(other_id)) =
-                find_asset_id(pool, project_id, other_type, &other_canonical).await
+                upsert_asset_stub(pool, project_id, other_type, &other_canonical).await
             {
                 let _ = sqlx::query(
                     "INSERT OR IGNORE INTO asset_relationships (id, project_id, from_asset_id, to_asset_id, relation, created_at) \
@@ -207,13 +219,16 @@ async fn upsert_asset_stub(
     project_id: &str,
     asset_type: &str,
     canonical: &str,
-) -> AppResult<()> {
+) -> AppResult<Option<String>> {
     let now = now_iso();
-    sqlx::query(
+    // RETURNING gives the peer id whether we inserted or conflicted —
+    // no second SELECT needed. On conflict, fetch via unique index.
+    let inserted: Option<String> = sqlx::query_scalar(
         "INSERT INTO assets (id, project_id, asset_type, canonical_value, status, first_seen_at, last_seen_at, \
          discovery_source, metadata, created_at, updated_at) \
          VALUES (?, ?, ?, ?, 'unknown', ?, ?, 'relationship', '{}', ?, ?) \
-         ON CONFLICT(project_id, asset_type, canonical_value) DO NOTHING",
+         ON CONFLICT(project_id, asset_type, canonical_value) DO NOTHING \
+         RETURNING id",
     )
     .bind(new_id())
     .bind(project_id)
@@ -223,9 +238,12 @@ async fn upsert_asset_stub(
     .bind(&now)
     .bind(&now)
     .bind(&now)
-    .execute(pool)
+    .fetch_optional(pool)
     .await?;
-    Ok(())
+    match inserted {
+        Some(id) => Ok(Some(id)),
+        None => find_asset_id(pool, project_id, asset_type, canonical).await,
+    }
 }
 
 pub async fn find_asset_id(

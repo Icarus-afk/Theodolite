@@ -5,7 +5,7 @@
 //! scan's pinned scope snapshot. Out-of-scope candidates are recorded as
 //! skipped counts, never contacted.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::HashSet;
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -295,8 +295,11 @@ pub async fn run_tls_cancel(
     let mut findings = Vec::new();
     let mut skipped = 0usize;
 
-    // Scope-filter first.
+    let tls_timeout = Duration::from_secs(get_u64(input, "timeout_secs", 8).clamp(3, 30));
+    // Scope-filter first + dedupe host:port (callers may list the same
+    // host from both the host inventory and its https URLs).
     let mut targets: Vec<(String, u16)> = Vec::new();
+    let mut seen_targets: HashSet<(String, u16)> = HashSet::new();
     for t in &all_targets {
         let host = t
             .get("host")
@@ -308,7 +311,9 @@ pub async fn run_tls_cancel(
             continue;
         }
         if evaluate(&rules, &host).is_allowed() {
-            targets.push((host, port));
+            if seen_targets.insert((host.clone(), port)) {
+                targets.push((host, port));
+            }
         } else {
             skipped += 1;
         }
@@ -327,7 +332,7 @@ pub async fn run_tls_cancel(
         let (h, pr) = (host.clone(), *port);
         join_set.spawn(async move {
             let _permit = permit;
-            let tls = inspect_tls_full(&h, pr, Duration::from_secs(10)).await;
+            let tls = inspect_tls_full(&h, pr, tls_timeout).await;
             (tls.host.clone(), tls.port, tls)
         });
     }
@@ -404,32 +409,55 @@ fn tls_findings(tls: &TlsInfo) -> Vec<NormalizedFinding> {
         return out;
     }
 
-    // Expiry / not-yet-valid.
+    // Expiry: only flag near-expiry/expired/not-yet-valid. Healthy certs
+    // are observations only (was: one informational finding per cert).
     if let (Some(na), Some(nb)) = (&tls.not_after, &tls.not_before) {
-        out.push(finding(
-            "Certificate validity window information",
-            "informational",
-            "high",
-            "tls",
-            &format!(
-                "Certificate for {} is valid from {} to {}. Issuer: {}.",
-                tls.host,
-                nb,
-                na,
-                tls.issuer.clone().unwrap_or_else(|| "unknown".into())
-            ),
-            "Ensure automated renewal is configured before expiry.",
-            asset_type,
-            &asset_value,
-            Some(&format!("{}:{}", tls.host, tls.port)),
-            ev(format!(
-                "valid {} -> {} issuer={}",
-                nb,
-                na,
-                tls.issuer.clone().unwrap_or_default()
-            )),
-            json!({}),
-        ));
+        let now = chrono::Utc::now();
+        let parse = |s: &str| {
+            chrono::DateTime::parse_from_rfc3339(s)
+                .map(|d| d.with_timezone(&chrono::Utc))
+                .ok()
+        };
+        let (expired, not_yet, days_left) = match (parse(na), parse(nb)) {
+            (Some(na_dt), Some(nb_dt)) => (now > na_dt, now < nb_dt, (na_dt - now).num_days()),
+            _ => (false, false, i64::MAX),
+        };
+        if expired || not_yet || days_left < 30 {
+            let (sev, title) = if expired {
+                ("high", "Certificate expired")
+            } else if not_yet {
+                ("medium", "Certificate not yet valid")
+            } else {
+                ("low", "Certificate expires soon")
+            };
+            out.push(finding(
+                title,
+                sev,
+                "high",
+                "tls",
+                &format!(
+                    "Certificate for {} is valid from {} to {} ({} day(s) left). Issuer: {}.",
+                    tls.host,
+                    nb,
+                    na,
+                    if days_left == i64::MAX { -1 } else { days_left },
+                    tls.issuer.clone().unwrap_or_else(|| "unknown".into())
+                ),
+                "Renew the certificate before expiry and verify automated renewal is configured.",
+                asset_type,
+                &asset_value,
+                Some(&format!("{}:{}", tls.host, tls.port)),
+                ev(format!(
+                    "valid {} -> {} issuer={} protocol={:?} cipher={:?}",
+                    nb,
+                    na,
+                    tls.issuer.clone().unwrap_or_default(),
+                    tls.negotiated_protocol,
+                    tls.cipher_suite
+                )),
+                json!({ "days_left": if days_left == i64::MAX { serde_json::Value::Null } else { json!(days_left) }, "protocol": tls.negotiated_protocol, "cipher": tls.cipher_suite }),
+            ));
+        }
     }
 
     // Weak signature algorithms.
@@ -560,7 +588,17 @@ pub async fn run_http_probe_cancel(
                     notes.push(format!("{url}: {stop}"));
                 }
                 if (200..600).contains(&ob.status) {
-                    let techs = detect_technologies(&ob);
+                    // http_observation already fingerprinted; recompute is
+                    // cheap relative to network but avoid by reusing when
+                    // the url observation carries technologies.
+                    let techs = observations
+                        .last()
+                        .and_then(|o| o.metadata.get("technologies"))
+                        .and_then(|v| {
+                            serde_json::from_value::<Vec<crate::fingerprint::Technology>>(v.clone())
+                                .ok()
+                        })
+                        .unwrap_or_else(|| detect_technologies(&ob));
                     let mut meta = json!({
                         "final_url": ob.final_url,
                         "status": ob.status,
@@ -647,59 +685,84 @@ fn http_observation(ob: &HttpObservation, source: &str, extra: &[String]) -> Nor
 /// reflection, CSP analysis, mixed content / missing TLS redirect, server
 /// banner hygiene, exposed sensitive paths (bounded allow-list of GETs).
 pub async fn run_web_checks(input: &Value) -> EngineRunOutput {
+    run_web_checks_cancel(input, None).await
+}
+
+/// Concurrent, cancellable web checks. Findings are header-derived, so the
+/// body read is capped at 64 KiB here (fingerprint excerpts still work);
+/// full-body fetching stays in http_probe.
+pub async fn run_web_checks_cancel(
+    input: &Value,
+    cancel: Option<&tokio::sync::watch::Receiver<bool>>,
+) -> EngineRunOutput {
     let rules = parse_rules(input);
     let urls = get_str_array(input, "urls");
     let timeout = Duration::from_secs(get_u64(input, "timeout_secs", 15).clamp(3, 60));
     let extra: Vec<String> = get_str_array(input, "extra_secrets");
     let auth_label = get_str(input, "auth_label").map(|s| s.to_string());
 
+    let concurrency = get_u64(input, "concurrency", 20).clamp(1, 64) as usize;
+    let mut extra_headers: Vec<(String, String)> = Vec::new();
+    if let Some(label) = &auth_label {
+        // label is "bearer:<token>" / "basic:<b64>" / "cookie:<value>" /
+        // "api_key:<value>" — resolved by the service layer from the
+        // keychain; the value never reaches logs (redacted in evidence).
+        if let Some((kind, value)) = label.split_once(':') {
+            match kind {
+                "bearer" => extra_headers.push(("Authorization".into(), format!("Bearer {value}"))),
+                "basic" => extra_headers.push(("Authorization".into(), format!("Basic {value}"))),
+                "cookie" => extra_headers.push(("Cookie".into(), value.to_string())),
+                "api_key" => extra_headers.push(("X-Api-Key".into(), value.to_string())),
+                _ => {}
+            }
+        }
+    }
+
     let mut observations = Vec::new();
     let mut findings = Vec::new();
     let mut notes = Vec::new();
-
+    let mut targets: Vec<String> = Vec::new();
     for url in &urls {
         let verdict = evaluate(&rules, url);
         if !verdict.is_allowed() {
             notes.push(format!("skipped by scope: {url} ({:?})", verdict.verdict));
             continue;
         }
-        let mut extra_headers: Vec<(String, String)> = Vec::new();
-        if let Some(label) = &auth_label {
-            // label is "bearer:<token>" / "basic:<b64>" / "cookie:<value>" /
-            // "api_key:<value>" — resolved by the service layer from the
-            // keychain; the value never reaches logs (redacted in evidence).
-            if let Some((kind, value)) = label.split_once(':') {
-                match kind {
-                    "bearer" => {
-                        extra_headers.push(("Authorization".into(), format!("Bearer {value}")))
-                    }
-                    "basic" => {
-                        extra_headers.push(("Authorization".into(), format!("Basic {value}")))
-                    }
-                    "cookie" => extra_headers.push(("Cookie".into(), value.to_string())),
-                    "api_key" => extra_headers.push(("X-Api-Key".into(), value.to_string())),
-                    _ => {}
-                }
+        targets.push(url.clone());
+    }
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(concurrency));
+    let mut join_set = tokio::task::JoinSet::new();
+    for url in &targets {
+        if let Some(rx) = cancel {
+            if *rx.borrow() {
+                notes.push("web checks cancelled by user; partial results preserved".into());
+                break;
             }
         }
-        let ob = match probe_http(
-            &rules,
-            url,
-            timeout,
-            crate::netprobe::MAX_BODY_BYTES,
-            &extra_headers,
-        )
-        .await
-        {
-            Ok(ob) => ob,
-            Err(e) => {
-                notes.push(format!("{url}: {e}"));
-                continue;
-            }
+        let Ok(permit) = sem.clone().acquire_owned().await else {
+            break;
         };
-
-        observations.push(http_observation(&ob, "builtin:webchecks", &extra));
-        findings.extend(web_check_findings(&ob, &extra));
+        let rules_c = rules.clone();
+        let headers_c = extra_headers.clone();
+        let url_c = url.clone();
+        join_set.spawn(async move {
+            let _permit = permit;
+            let url_for_err = url_c.clone();
+            probe_http(&rules_c, &url_c, timeout, 64 * 1024, &headers_c)
+                .await
+                .map(|ob| (url_c, Ok(ob)))
+                .unwrap_or_else(|e| (url_for_err, Err(e.to_string())))
+        });
+    }
+    while let Some(done) = join_set.join_next().await {
+        match done {
+            Ok((_url, Ok(ob))) => {
+                observations.push(http_observation(&ob, "builtin:webchecks", &extra));
+                findings.extend(web_check_findings(&ob, &extra));
+            }
+            Ok((url, Err(e))) => notes.push(format!("{url}: {e}")),
+            Err(e) => notes.push(format!("web-check task failed: {e}")),
+        }
     }
 
     EngineRunOutput {
@@ -1037,6 +1100,17 @@ fn cookie_findings(
 /// observation per open port. Closed/filtered ports produce no rows —
 /// silence means "closed", never fabricated opens.
 pub async fn run_port_probe(input: &Value) -> EngineRunOutput {
+    run_port_probe_cancel(input, None).await
+}
+
+/// Concurrent TCP-connect prober (nmap fallback): one global semaphore
+/// across all host×port probes (was: sequential hosts with per-host
+/// barriers). Emits one host observation per resolved target plus one
+/// service observation per open port.
+pub async fn run_port_probe_cancel(
+    input: &Value,
+    cancel: Option<&tokio::sync::watch::Receiver<bool>>,
+) -> EngineRunOutput {
     let targets = crate::engines::get_str_array(input, "targets");
     let ports: Vec<u16> = match input.get("ports") {
         Some(Value::Number(n)) => {
@@ -1052,40 +1126,67 @@ pub async fn run_port_probe(input: &Value) -> EngineRunOutput {
     };
     let concurrency = crate::engines::get_u64(input, "concurrency", 20).clamp(1, 64) as usize;
     let mut observations = Vec::new();
-    let mut checked = 0usize;
+    let mut notes = Vec::new();
 
+    // Resolve first (IP literals skip DNS), then probe concurrently.
+    let mut resolved: Vec<(String, std::net::IpAddr)> = Vec::new();
+    let mut host_obs: Vec<NormalizedObservation> = Vec::new();
     for target in &targets {
         let host = target.trim();
         if host.is_empty() || host.contains('/') {
             continue;
         }
-        // Resolve once; unresolvable hosts are noted, not probed blindly.
-        let addrs: Vec<std::net::SocketAddr> = match tokio::net::lookup_host((host, 443)).await {
-            Ok(iter) => iter.collect(),
-            Err(_) => continue,
-        };
-        let Some(first) = addrs.first().copied() else {
+        if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+            resolved.push((host.to_string(), ip));
+            host_obs.push(obs(
+                "ip_address",
+                host,
+                "builtin:ports",
+                json!({ "literal": true }),
+                "active",
+            ));
             continue;
-        };
-        let ip = first.ip();
-        observations.push(obs(
-            "hostname",
-            host,
-            "builtin:ports",
-            json!({ "addresses": [ip.to_string()] }),
-            "active",
-        ));
-        checked += 1;
-        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(concurrency));
-        let mut set = tokio::task::JoinSet::new();
+        }
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            tokio::net::lookup_host((host, 443)),
+        )
+        .await
+        {
+            Ok(Ok(mut iter)) => {
+                if let Some(first) = iter.next() {
+                    resolved.push((host.to_string(), first.ip()));
+                    host_obs.push(obs(
+                        "hostname",
+                        host,
+                        "builtin:ports",
+                        json!({ "addresses": [first.ip().to_string()] }),
+                        "active",
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    observations.extend(host_obs);
+    let checked = resolved.len();
+
+    let sem2 = std::sync::Arc::new(tokio::sync::Semaphore::new(concurrency));
+    let mut set2 = tokio::task::JoinSet::new();
+    for (host, ip) in &resolved {
         for port in &ports {
-            let Ok(permit) = sem.clone().acquire_owned().await else {
+            if let Some(rx) = cancel {
+                if *rx.borrow() {
+                    break;
+                }
+            }
+            let Ok(permit) = sem2.clone().acquire_owned().await else {
                 break;
             };
-            let (h, p) = (host.to_string(), *port);
-            set.spawn(async move {
+            let (h, p, ip_c) = (host.clone(), *port, *ip);
+            set2.spawn(async move {
                 let _permit = permit;
-                let addr = std::net::SocketAddr::new(ip, p);
+                let addr = std::net::SocketAddr::new(ip_c, p);
                 let open = tokio::time::timeout(
                     std::time::Duration::from_secs(2),
                     tokio::net::TcpStream::connect(addr),
@@ -1096,21 +1197,20 @@ pub async fn run_port_probe(input: &Value) -> EngineRunOutput {
                 (h, p, open)
             });
         }
-        while let Some(done) = set.join_next().await {
-            if let Ok((h, p, true)) = done {
-                observations.push(NormalizedObservation {
-                    asset_type: "service".to_string(),
-                    canonical_value: format!("{h}:{p}/tcp"),
-                    display_name: None,
-                    status: "active".to_string(),
-                    source: "builtin:ports".to_string(),
-                    metadata: json!({ "port": p, "protocol": "tcp", "state": "open" }),
-                    relationship: Some(("runs_on".into(), "hostname".into(), h.clone())),
-                });
-            }
+    }
+    while let Some(done) = set2.join_next().await {
+        if let Ok((h, p, true)) = done {
+            observations.push(NormalizedObservation {
+                asset_type: "service".to_string(),
+                canonical_value: format!("{h}:{p}/tcp"),
+                display_name: None,
+                status: "active".to_string(),
+                source: "builtin:ports".to_string(),
+                metadata: json!({ "port": p, "protocol": "tcp", "state": "open" }),
+                relationship: Some(("runs_on".into(), "hostname".into(), h.clone())),
+            });
         }
     }
-    let mut notes = Vec::new();
     if checked == 0 && !targets.is_empty() {
         notes.push(format!(
             "built-in port probe could not resolve any of {} target(s)",
@@ -1131,18 +1231,29 @@ pub async fn run_port_probe(input: &Value) -> EngineRunOutput {
 /// input: { "seeds": [...], "scope_rules": [...], "max_pages": 50,
 ///          "max_depth": 3, "timeout_secs": 10 }
 pub async fn run_crawl(input: &Value) -> EngineRunOutput {
+    run_crawl_cancel(input, None).await
+}
+
+/// Level-synchronous concurrent BFS crawler (GET-only, same-seed-host,
+/// scope-gated). Endpoints only — no per-page fingerprinting.
+pub async fn run_crawl_cancel(
+    input: &Value,
+    cancel: Option<&tokio::sync::watch::Receiver<bool>>,
+) -> EngineRunOutput {
     let rules = parse_rules(input);
     let seeds = get_str_array(input, "seeds");
-    let max_pages = get_u64(input, "max_pages", 50).clamp(1, 500) as usize;
-    let max_depth = get_u64(input, "max_depth", 3).clamp(0, 8) as usize;
+    let max_pages = get_u64(input, "max_pages", 300).clamp(1, 2000) as usize;
+    let max_depth = get_u64(input, "max_depth", 2).clamp(0, 5) as usize;
     let timeout = Duration::from_secs(get_u64(input, "timeout_secs", 10).clamp(3, 30));
+    let concurrency = get_u64(input, "concurrency", 10).clamp(1, 32) as usize;
+    const MAX_LINKS_PER_PAGE: usize = 200;
 
     let mut observations = Vec::new();
     let mut notes = Vec::new();
     let mut visited: HashSet<String> = HashSet::new();
-    let mut queue: VecDeque<(String, usize)> = VecDeque::new();
     let mut seed_hosts: HashSet<String> = HashSet::new();
 
+    let mut level_urls: Vec<String> = Vec::new();
     for seed in &seeds {
         if evaluate(&rules, seed).is_allowed() {
             if let Ok(u) = url::Url::parse(seed) {
@@ -1150,71 +1261,100 @@ pub async fn run_crawl(input: &Value) -> EngineRunOutput {
                     seed_hosts.insert(h.to_ascii_lowercase());
                 }
             }
-            queue.push_back((seed.clone(), 0));
+            if let Some(c) = canonical_url(seed) {
+                if visited.insert(c.clone()) {
+                    level_urls.push(c);
+                }
+            }
         } else {
             notes.push(format!("crawl seed skipped by scope: {seed}"));
         }
     }
 
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(concurrency));
     let mut pages = 0usize;
-    while let Some((url_str, depth)) = queue.pop_front() {
+    let mut depth = 0usize;
+    while !level_urls.is_empty() {
         if pages >= max_pages {
             notes.push(format!(
                 "crawl stopped at max_pages={max_pages} (more URLs may exist)"
             ));
             break;
         }
-        let canonical = match canonical_url(&url_str) {
-            Some(c) => c,
-            None => continue,
-        };
-        if !visited.insert(canonical.clone()) {
-            continue;
-        }
-        if !evaluate(&rules, &canonical).is_allowed() {
-            continue;
-        }
-        pages += 1;
-        let ob = match probe_http(
-            &rules,
-            &canonical,
-            timeout,
-            crate::netprobe::MAX_BODY_BYTES,
-            &[],
-        )
-        .await
-        {
-            Ok(ob) => ob,
-            Err(e) => {
-                notes.push(format!("crawl {canonical}: {e}"));
-                continue;
+        if let Some(rx) = cancel {
+            if *rx.borrow() {
+                notes.push("crawl cancelled by user; partial results preserved".into());
+                break;
             }
-        };
-        observations.push(http_observation(&ob, "builtin:crawl", &[]));
-        if ob.status == 405 {
-            // Method not allowed on GET is fine — no finding (non-destructive).
         }
-
-        if depth < max_depth {
-            for link in extract_links(&ob.body_excerpt, &ob.final_url) {
-                // Same-host (or seed-host) + in-scope only; never follow
-                // off-scope or off-seed-host links.
-                if let Ok(u) = url::Url::parse(&link) {
-                    if let Some(h) = u.host_str() {
-                        let hl = h.to_ascii_lowercase();
-                        if !seed_hosts.contains(&hl) {
-                            continue;
+        // Respect remaining budget for this level.
+        let budget_left = max_pages - pages;
+        let level_batch: Vec<String> = level_urls.iter().take(budget_left).cloned().collect();
+        let mut set = tokio::task::JoinSet::new();
+        for url_str in &level_batch {
+            let Ok(permit) = sem.clone().acquire_owned().await else {
+                break;
+            };
+            let rules_c = rules.clone();
+            let url_c = url_str.clone();
+            set.spawn(async move {
+                let _permit = permit;
+                let url_for_err = url_c.clone();
+                probe_http(&rules_c, &url_c, timeout, 256 * 1024, &[])
+                    .await
+                    .map(|ob| (url_c, Ok(ob)))
+                    .unwrap_or_else(|e| (url_for_err, Err(e.to_string())))
+            });
+        }
+        let mut next_level: Vec<String> = Vec::new();
+        while let Some(done) = set.join_next().await {
+            match done {
+                Ok((_req, Ok(ob))) => {
+                    pages += 1;
+                    observations.push(obs(
+                        "url",
+                        &ob.final_url,
+                        "builtin:crawl",
+                        json!({
+                            "requested_url": ob.requested_url,
+                            "status": ob.status,
+                            "redirects": ob.redirect_chain,
+                        }),
+                        "active",
+                    ));
+                    if depth < max_depth {
+                        let mut links = extract_links(&ob.body_excerpt, &ob.final_url);
+                        links.truncate(MAX_LINKS_PER_PAGE);
+                        for link in links {
+                            if let Ok(u) = url::Url::parse(&link) {
+                                if let Some(h) = u.host_str() {
+                                    if !seed_hosts.contains(&h.to_ascii_lowercase()) {
+                                        continue;
+                                    }
+                                }
+                            }
+                            if !evaluate(&rules, &link).is_allowed() {
+                                continue;
+                            }
+                            if let Some(c) = canonical_url(&link) {
+                                if visited.insert(c.clone()) {
+                                    next_level.push(c);
+                                }
+                            }
                         }
                     }
                 }
-                if evaluate(&rules, &link).is_allowed() {
-                    queue.push_back((link, depth + 1));
+                Ok((req, Err(e))) => {
+                    pages += 1;
+                    notes.push(format!("crawl {req}: {e}"));
                 }
+                Err(e) => notes.push(format!("crawl task failed: {e}")),
             }
         }
+        level_urls = next_level;
+        depth += 1;
     }
 
-    // Crawler emits endpoint inventory; header checks run via web_checks.
     EngineRunOutput {
         observations,
         findings: Vec::new(),

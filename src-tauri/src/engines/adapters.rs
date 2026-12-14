@@ -26,7 +26,44 @@ use crate::scope::normalize_host;
 
 // --------------------------------------------------------------- generic shell
 
+/// In-process detection cache: version-probing a binary on every
+/// invocation (per domain, per nmap batch) cost seconds each run.
+static DETECT_CACHE: std::sync::LazyLock<
+    tokio::sync::Mutex<std::collections::HashMap<String, (Detection, std::time::Instant)>>,
+> = std::sync::LazyLock::new(|| tokio::sync::Mutex::new(std::collections::HashMap::new()));
+
+pub async fn clear_detect_cache() {
+    DETECT_CACHE.lock().await.clear();
+}
+
 async fn detect_binary(
+    descriptor: &crate::engines::EngineDescriptor,
+    managed_dir: Option<&Path>,
+) -> Detection {
+    let cache_key = format!(
+        "{}|{}",
+        descriptor.adapter_id,
+        managed_dir
+            .map(|d| d.display().to_string())
+            .unwrap_or_default()
+    );
+    {
+        let cache = DETECT_CACHE.lock().await;
+        if let Some((det, at)) = cache.get(&cache_key) {
+            if at.elapsed() < std::time::Duration::from_secs(120) {
+                return det.clone();
+            }
+        }
+    }
+    let detection = detect_binary_uncached(descriptor, managed_dir).await;
+    DETECT_CACHE
+        .lock()
+        .await
+        .insert(cache_key, (detection.clone(), std::time::Instant::now()));
+    detection
+}
+
+async fn detect_binary_uncached(
     descriptor: &crate::engines::EngineDescriptor,
     managed_dir: Option<&Path>,
 ) -> Detection {
@@ -287,7 +324,7 @@ impl Engine for HttpxProbe {
             return Ok(EngineRunOutput::default());
         }
         let threads = get_u64(input, "threads", 10).clamp(1, 50).to_string();
-        let args = vec![
+        let mut args = vec![
             "-silent".to_string(),
             "-json".to_string(),
             "-title".to_string(),
@@ -300,10 +337,41 @@ impl Engine for HttpxProbe {
             threads,
             "-timeout".to_string(),
             get_u64(input, "timeout_secs", 10).clamp(3, 60).to_string(),
+            "-retries".to_string(),
+            "1".to_string(),
         ];
-        let stdin_data = urls.join("\n") + "\n";
-        let (out, stdout) =
-            run_with_stdin_capture("httpx", detection, args, &stdin_data, ctx, cancel).await?;
+        let rate = get_u64(input, "rate_limit", 0);
+        if rate > 0 {
+            args.push("-rl".to_string());
+            args.push(rate.to_string());
+        }
+        // Chunked invocations bound the blast radius of a hung tool and
+        // keep each run's output well under the stdout cap.
+        let chunk_size = 2000usize;
+        let mut stdout_all = String::new();
+        let mut last_out: Option<process::ProcessOutput> = None;
+        let mut chunk_notes: Vec<String> = Vec::new();
+        for chunk in urls.chunks(chunk_size) {
+            if *cancel.borrow() {
+                chunk_notes.push("httpx cancelled; partial results preserved".into());
+                break;
+            }
+            let stdin_data = chunk.join("\n") + "\n";
+            let (out, stdout) =
+                run_with_stdin_capture("httpx", detection, args.clone(), &stdin_data, ctx, cancel)
+                    .await?;
+            if out.record.timed_out {
+                chunk_notes.push(format!(
+                    "httpx chunk of {} URL(s) timed out; partial results kept",
+                    chunk.len()
+                ));
+            }
+            stdout_all.push_str(&stdout);
+            last_out = Some(out);
+        }
+        let out = last_out
+            .ok_or_else(|| AppError::Internal("httpx produced no execution record".into()))?;
+        let stdout = stdout_all;
         let mut observations = Vec::new();
         for line in stdout.lines() {
             let line = line.trim();
@@ -734,27 +802,36 @@ impl Engine for KatanaCrawl {
         }
         let depth = get_u64(input, "depth", 2).clamp(1, 3).to_string();
         let crawl_timeout = get_u64(input, "timeout_secs", 10).clamp(3, 30).to_string();
-        let max_pages = get_u64(input, "max_pages", 300).clamp(10, 2000).to_string();
-        let args = vec![
+        let concurrency = get_u64(input, "concurrency", 10).clamp(1, 32).to_string();
+        let rate_limit = get_u64(input, "rate_limit", 0);
+        let max_duration = get_u64(input, "max_duration_secs", 240)
+            .clamp(30, 1800)
+            .to_string();
+        // NOTE: katana -c is *concurrency*, not a page/duration budget
+        // (earlier code passed max_pages there by mistake). Duration is
+        // bounded by -md (max-duration); page count is enforced post-hoc
+        // with dedupe + cap below, and the ctx kill is the backstop.
+        let mut args = vec![
             "-silent".to_string(),
             "-d".to_string(),
             depth,
-            "-c".to_string(),
-            max_pages,
             "-jc".to_string(), // parse JS for endpoints
             "-kf".to_string(),
             "all".to_string(),
-            // Bounded politeness: per-request timeout + small concurrency.
-            // Without -c (max crawl duration) katana runs until its
-            // internal queue drains, which on hundreds of seeds is hours.
             "-timeout".to_string(),
             crawl_timeout,
             "-retry".to_string(),
             "1".to_string(),
-            "-concurrency".to_string(),
-            "5".to_string(),
+            "-c".to_string(),
+            concurrency,
+            "-md".to_string(),
+            max_duration,
             // GET-only: katana crawls with GET by default for discovery.
         ];
+        if rate_limit > 0 {
+            args.push("-rate-limit".to_string());
+            args.push(rate_limit.to_string());
+        }
         // Seeds via -u flags (argv), one per URL.
         let mut argv = args;
         for u in &urls {
@@ -853,17 +930,46 @@ impl Engine for NucleiChecks {
             get_u64(input, "rate_limit", 25).clamp(1, 150).to_string(),
             "-timeout".to_string(),
             get_u64(input, "timeout_secs", 10).clamp(3, 30).to_string(),
+            "-bulk-size".to_string(),
+            get_u64(input, "concurrency", 25).clamp(5, 100).to_string(),
+            "-concurrency".to_string(),
+            get_u64(input, "concurrency", 10).clamp(1, 50).to_string(),
+            "-max-host-error".to_string(),
+            "5".to_string(),
         ];
         if !severity_filter.is_empty() {
             args.push("-severity".to_string());
             args.push(severity_filter);
         }
-        for u in &urls {
-            args.push("-u".to_string());
-            args.push(u.clone());
+        // Chunked: bounds argv size (ARG_MAX) and per-invocation timeout
+        // blast radius; partial results survive between chunks.
+        let chunk_size = 100usize;
+        let mut stdout_all = String::new();
+        let mut last_out: Option<process::ProcessOutput> = None;
+        let mut chunk_notes: Vec<String> = Vec::new();
+        for chunk in urls.chunks(chunk_size) {
+            if *cancel.borrow() {
+                chunk_notes.push("nuclei cancelled; partial results preserved".into());
+                break;
+            }
+            let mut chunk_args = args.clone();
+            for u in chunk {
+                chunk_args.push("-u".to_string());
+                chunk_args.push(u.clone());
+            }
+            let (out, stdout) = exec("nuclei", detection, chunk_args, None, ctx, cancel).await?;
+            if out.record.timed_out {
+                chunk_notes.push(format!(
+                    "nuclei chunk of {} URL(s) timed out; partial results kept",
+                    chunk.len()
+                ));
+            }
+            stdout_all.push_str(&stdout);
+            last_out = Some(out);
         }
-
-        let (out, stdout) = exec("nuclei", detection, args, None, ctx, cancel).await?;
+        let out = last_out
+            .ok_or_else(|| AppError::Internal("nuclei produced no execution record".into()))?;
+        let stdout = stdout_all;
         let mut findings = Vec::new();
         for line in stdout.lines() {
             let line = line.trim();

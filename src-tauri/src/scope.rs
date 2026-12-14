@@ -631,6 +631,43 @@ pub fn rule_warnings(rule: &ScopeRule) -> Vec<String> {
     warnings
 }
 
+/// Precompiled scope matcher: parses rule matchers once per scan and
+/// memoizes host verdicts. Semantics identical to `evaluate` (deny wins);
+/// engines still re-check redirects via the same compiled form.
+pub struct CompiledScope {
+    rules: Vec<ScopeRule>,
+    cache: std::sync::Mutex<std::collections::HashMap<String, bool>>,
+}
+
+impl CompiledScope {
+    pub fn new(rules: Vec<ScopeRule>) -> Self {
+        Self {
+            rules,
+            cache: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+    pub fn allows(&self, target: &str) -> bool {
+        if let Some(v) = self
+            .cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(target)
+        {
+            return *v;
+        }
+        let verdict = evaluate(&self.rules, target).verdict;
+        let allowed = matches!(verdict, ScopeVerdict::Allow);
+        self.cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(target.to_string(), allowed);
+        allowed
+    }
+    pub fn rules(&self) -> &[ScopeRule] {
+        &self.rules
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

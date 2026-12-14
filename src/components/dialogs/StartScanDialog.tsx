@@ -39,10 +39,17 @@ const ALL_STAGES_UI = [
   { id: "http_probe", label: "HTTP probing", hint: "Reachability + fingerprinting" },
   { id: "web_checks", label: "Web checks", hint: "Headers, cookies, CORS, CSP" },
   { id: "tls_inspect", label: "TLS inspection", hint: "Certificates + TLS findings" },
-  { id: "port_scan", label: "Port scan", hint: "TCP services (nmap/naabu)" },
+  { id: "port_scan", label: "Port scan", hint: "naabu discovery + nmap versions" },
   { id: "crawl", label: "Crawl", hint: "Bounded GET endpoint discovery" },
   { id: "template_checks", label: "Template checks", hint: "Nuclei safe templates" },
+  { id: "content_discovery", label: "Content discovery (Deep)", hint: "Bounded sensitive-path probes (gobuster)" },
+  { id: "waf_check", label: "WAF check", hint: "wafw00f firewall identification" },
+  { id: "dast_passive", label: "Passive DAST (Deep)", hint: "ZAP daemon passive alerts" },
 ] as const;
+
+function numOr(v: unknown, fallback: number): number {
+  return typeof v === "number" && Number.isFinite(v) ? v : fallback;
+}
 
 interface RunningScan {
   scanId: string;
@@ -126,14 +133,37 @@ export function StartScanDialog({
   }, [open]);
 
   const [customStages, setCustomStages] = useState<string[] | null>(null);
+  // Per-scan tuning overrides (empty = profile defaults).
+  const [conc, setConc] = useState("");
+  const [timeoutSecs, setTimeoutSecs] = useState("");
+  const [rateLimit, setRateLimit] = useState("");
+  const [crawlPages, setCrawlPages] = useState("");
+  const [portTop, setPortTop] = useState("");
   const [saveName, setSaveName] = useState("");
   const [savingProfile, setSavingProfile] = useState(false);
 
   const selectedProfile = profiles.find((p) => p.name === profileKey || p.id === profileKey);
+  // Preview must equal what will execute: explicit initialStages win over
+  // the profile list (Web Security / retests pass focused stages).
   const stagesPreview: string[] =
-    (selectedProfile?.config?.stages as string[] | undefined) ??
     initialStages ??
+    (selectedProfile?.config?.stages as string[] | undefined) ??
     [];
+  const profileCfg = (selectedProfile?.config ?? {}) as Record<string, unknown>;
+
+  const effectiveConfig = (): Record<string, unknown> | null => {
+    const out: Record<string, unknown> = {};
+    const put = (key: string, raw: string) => {
+      const n = Number(raw);
+      if (raw.trim() !== "" && Number.isFinite(n) && n > 0) out[key] = Math.floor(n);
+    };
+    put("concurrency", conc);
+    put("timeout_secs", timeoutSecs);
+    put("rate_limit_per_sec", rateLimit);
+    put("crawl_max_pages", crawlPages);
+    put("port_top", portTop);
+    return Object.keys(out).length > 0 ? out : null;
+  };
 
   const toggleStage = (stageId: string, on: boolean) => {
     setCustomStages((prev) => {
@@ -151,10 +181,13 @@ export function StartScanDialog({
       const created = await api.createScanProfile(profileId, projectId, saveName.trim(), {
         label: saveName.trim(),
         stages: customStages,
-        concurrency: 10,
-        rate_limit_per_sec: 8,
-        timeout_secs: 20,
-        request_budget: 5000,
+        concurrency: numOr(profileCfg.concurrency, 10),
+        rate_limit_per_sec: numOr(profileCfg.rate_limit_per_sec, 8),
+        timeout_secs: numOr(profileCfg.timeout_secs, 20),
+        request_budget: numOr(profileCfg.request_budget, 5000),
+        ...(typeof profileCfg.port_top === "number" ? { port_top: profileCfg.port_top } : {}),
+        ...(typeof profileCfg.crawl_max_pages === "number" ? { crawl_max_pages: profileCfg.crawl_max_pages } : {}),
+        ...(effectiveConfig() ?? {}),
       });
       toast.success(`Custom profile "${saveName.trim()}" saved`);
       setSaveName("");
@@ -207,6 +240,7 @@ export function StartScanDialog({
         stages: customStages ?? initialStages ?? null,
         confirmed,
         credentialId: credentialId === "__none__" ? null : credentialId,
+        config: effectiveConfig(),
       });
       const scanId = String(result.scanId ?? result.scan_id ?? "");
       const correlationId = String(result.correlationId ?? result.correlation_id ?? "");
@@ -410,6 +444,34 @@ export function StartScanDialog({
               </p>
             </div>
           </div>
+
+          <section aria-label="Scan tuning" className="rounded-md border p-3">
+            <h3 className="mb-2 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+              Tuning (optional — blank uses profile defaults)
+            </h3>
+            <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
+              <div className="space-y-1">
+                <Label htmlFor="scan-conc" className="text-xs">Concurrency</Label>
+                <Input id="scan-conc" type="number" min={1} max={64} placeholder={String(numOr(profileCfg.concurrency, 10))} value={conc} onChange={(e) => setConc(e.target.value)} className="h-8 text-xs" />
+              </div>
+              <div className="space-y-1">
+                <Label htmlFor="scan-timeout" className="text-xs">Timeout (s)</Label>
+                <Input id="scan-timeout" type="number" min={3} max={120} placeholder={String(numOr(profileCfg.timeout_secs, 20))} value={timeoutSecs} onChange={(e) => setTimeoutSecs(e.target.value)} className="h-8 text-xs" />
+              </div>
+              <div className="space-y-1">
+                <Label htmlFor="scan-rate" className="text-xs">Rate /s (0=off)</Label>
+                <Input id="scan-rate" type="number" min={0} placeholder={String(numOr(profileCfg.rate_limit_per_sec, 0))} value={rateLimit} onChange={(e) => setRateLimit(e.target.value)} className="h-8 text-xs" />
+              </div>
+              <div className="space-y-1">
+                <Label htmlFor="scan-crawl" className="text-xs">Crawl pages</Label>
+                <Input id="scan-crawl" type="number" min={10} max={2000} placeholder={String(numOr(profileCfg.crawl_max_pages, 300))} value={crawlPages} onChange={(e) => setCrawlPages(e.target.value)} className="h-8 text-xs" />
+              </div>
+              <div className="space-y-1">
+                <Label htmlFor="scan-ports" className="text-xs">Top ports</Label>
+                <Input id="scan-ports" type="number" min={10} max={1000} placeholder={String(numOr(profileCfg.port_top, 100))} value={portTop} onChange={(e) => setPortTop(e.target.value)} className="h-8 text-xs" />
+              </div>
+            </div>
+          </section>
 
           <label className="flex items-start gap-2.5 rounded-md border border-severity-medium/40 bg-severity-medium/10 px-3 py-2.5 text-sm">
             <Checkbox

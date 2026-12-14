@@ -379,8 +379,32 @@ pub const BUILTIN_ENGINES: &[&str] = &[
 
 /// Detect every known tool against PATH + managed dir (with timeouts).
 pub async fn detect_all(managed_dir: Option<&Path>) -> Vec<(EngineDescriptor, Detection)> {
-    let mut out = Vec::new();
+    // Parallel probes (was 16 serial version spawns, up to ~160s worst case).
+    let managed_owned: Option<std::path::PathBuf> = managed_dir.map(|p| p.to_path_buf());
+    let mut handles = Vec::new();
     for descriptor in tool_descriptors() {
+        let managed_c = managed_owned.clone();
+        handles.push(tokio::spawn(async move {
+            let managed_ref = managed_c.as_deref();
+            detect_one(&descriptor, managed_ref).await
+        }));
+    }
+    let mut out = Vec::new();
+    for h in handles {
+        if let Ok(pair) = h.await {
+            out.push(pair);
+        }
+    }
+    out.sort_by(|a, b| a.0.adapter_id.cmp(&b.0.adapter_id));
+    out
+}
+
+async fn detect_one(
+    descriptor: &EngineDescriptor,
+    managed_dir: Option<&Path>,
+) -> (EngineDescriptor, Detection) {
+    let descriptor = descriptor.clone();
+    {
         // ZAP's binary is zap.sh on Unix, zap.bat on Windows; fall back to zap.
         let mut found = process::find_binary(descriptor.binary_name, managed_dir);
         if found.is_none() && descriptor.adapter_id == "zap" {
@@ -410,9 +434,8 @@ pub async fn detect_all(managed_dir: Option<&Path>) -> Vec<(EngineDescriptor, De
                 source: ToolSource::Unknown,
             },
         };
-        out.push((descriptor, detection));
+        (descriptor, detection)
     }
-    out
 }
 
 #[cfg(test)]
