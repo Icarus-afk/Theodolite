@@ -133,7 +133,11 @@ export function CommandPalette({
       }
       setLoading(true);
       try {
-        const found = await api.globalSearch(profileId, debounced.trim());
+        const found = await api.globalSearch(
+          profileId,
+          debounced.trim(),
+          app.activeWorkspaceId === "__all__" ? null : app.activeWorkspaceId,
+        );
         if (cancelled) return;
         setResults(found);
         setHighlight(0);
@@ -147,7 +151,7 @@ export function CommandPalette({
     return () => {
       cancelled = true;
     };
-  }, [open, debounced, profileId]);
+  }, [open, debounced, profileId, app.activeWorkspaceId]);
 
   const visible = useMemo(
     () =>

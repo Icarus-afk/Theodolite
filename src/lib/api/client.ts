@@ -185,10 +185,15 @@ export const previewScope = (profileId: string, projectId: string, target: strin
 
 // ------------------------------------------------------------------ overview / settings / search
 
-export const getOverview = (profileId: string, projectId?: string | null) =>
+export const getOverview = (
+  profileId: string,
+  projectId?: string | null,
+  workspaceId?: string | null,
+) =>
   call<Overview>("get_overview", {
     profileId,
     projectId: projectId ?? null,
+    workspaceId: workspaceId ?? null,
   });
 
 export const getSettings = () => call<Settings>("get_settings");
@@ -211,8 +216,16 @@ export const updateSettings = (patch: {
     },
   });
 
-export const globalSearch = (profileId: string, query: string) =>
-  call<SearchResultItem[]>("global_search", { profileId, query });
+export const globalSearch = (
+  profileId: string,
+  query: string,
+  workspaceId?: string | null,
+) =>
+  call<SearchResultItem[]>("global_search", {
+    profileId,
+    query,
+    workspaceId: workspaceId ?? null,
+  });
 
 export const getAppInfo = () => call<AppInfo>("app_info");
 

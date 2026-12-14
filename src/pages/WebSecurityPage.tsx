@@ -41,10 +41,7 @@ export function WebSecurityPage() {
   const app = useApp();
   const toast = useToast();
   const profileId = app.activeProfile?.id;
-  const activeProjects = useMemo(
-    () => app.projects.filter((p) => p.status === "active"),
-    [app.projects],
-  );
+  const activeProjects = app.scopedActiveProjects;
   const [startOpen, setStartOpen] = useState(false);
   const [previewId, setPreviewId] = useState<string | null>(null);
 

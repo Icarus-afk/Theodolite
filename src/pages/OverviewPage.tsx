@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import {useEffect, useState} from "react";
 import { Link } from "react-router-dom";
 import { AlertTriangle, FolderKanban, Globe, Plus, Radar, ShieldAlert, Users, Wrench } from "lucide-react";
 
@@ -34,13 +34,14 @@ export function OverviewPage() {
   const toast = useToast();
   const profileId = app.activeProfile?.id;
   const [projectFilter, setProjectFilter] = useState<string>("__all__");
+  // Workspace switch invalidates any locally chosen project filter.
+  useEffect(() => {
+    setProjectFilter("__all__");
+  }, [app.activeWorkspaceId]);
   const [workspaceOpen, setWorkspaceOpen] = useState(false);
   const [projectOpen, setProjectOpen] = useState(false);
 
-  const activeProjects = useMemo(
-    () => app.projects.filter((p) => p.status === "active"),
-    [app.projects],
-  );
+  const activeProjects = app.scopedActiveProjects;
   const selectedProjectId =
     projectFilter === "__all__"
       ? (app.activeProject?.id ?? null)
@@ -49,9 +50,9 @@ export function OverviewPage() {
   const { data, error, loading, refetch } = useAsync(
     async () => {
       if (!profileId) return null;
-      return api.getOverview(profileId, selectedProjectId);
+      return api.getOverview(profileId, selectedProjectId, app.activeWorkspaceId === "__all__" ? null : app.activeWorkspaceId);
     },
-    [profileId, selectedProjectId],
+    [profileId, selectedProjectId, app.activeWorkspaceId],
   );
 
   const queueReq = useAsync(

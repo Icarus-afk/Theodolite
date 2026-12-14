@@ -18,6 +18,11 @@ import type {
 } from "@/lib/api/types";
 import { toApiError } from "@/lib/api/types";
 import { applyTheme, onSystemThemeChange, readCachedTheme } from "@/lib/theme";
+import {
+  activeScopedProjects,
+  reconcileSelection,
+  selectionKeys,
+} from "@/lib/selection";
 
 interface AppState {
   loading: boolean;
@@ -32,15 +37,18 @@ interface AppState {
   setTheme: (theme: ThemePreference) => Promise<void>;
   setSidebarCollapsed: (collapsed: boolean) => Promise<void>;
   switchProfile: (profileId: string) => Promise<void>;
-  /** Workspace switcher selection ("__all__" = all workspaces). Persisted locally. */
+  /** Workspace switcher selection ("__all__" = all workspaces).
+   * Persisted per-profile; reconciled against loaded data. */
   activeWorkspaceId: string;
   setActiveWorkspaceId: (id: string) => void;
-  /** Globally active project for project-scoped pages (persisted locally).
-   * Empty string means "no explicit choice" (pages fall back to first). */
+  /** Globally active project for project-scoped pages (per-profile persisted).
+   * Always scoped to the active workspace when one is selected. */
   activeProjectId: string;
   setActiveProjectId: (id: string) => void;
-  /** Resolved active project (explicit choice if valid, else first active). */
+  /** Resolved active project (choice if valid in scope, else first in scope). */
   activeProject: Project | null;
+  /** Active projects within the current workspace scope (single source). */
+  scopedActiveProjects: Project[];
   /** Unacknowledged notifications for the active profile (sidebar badge). */
   unreadNotifications: number;
   refreshNotificationCount: () => Promise<void>;
@@ -63,6 +71,32 @@ const AppContext = createContext<AppState | null>(null);
 const WORKSPACE_KEY = "theodolite-active-workspace";
 const PROJECT_KEY = "theodolite-active-project";
 
+function readSelection(profileId: string | null): { workspaceId: string; projectId: string } {
+  const keys = selectionKeys(profileId);
+  try {
+    return {
+      workspaceId: localStorage.getItem(keys.workspace) ?? "__all__",
+      projectId: localStorage.getItem(keys.project) ?? "",
+    };
+  } catch {
+    return { workspaceId: "__all__", projectId: "" };
+  }
+}
+
+function writeSelection(
+  profileId: string | null,
+  sel: { workspaceId: string; projectId: string },
+) {
+  const keys = selectionKeys(profileId);
+  try {
+    localStorage.setItem(keys.workspace, sel.workspaceId);
+    if (sel.projectId) localStorage.setItem(keys.project, sel.projectId);
+    else localStorage.removeItem(keys.project);
+  } catch {
+    /* storage unavailable */
+  }
+}
+
 export function AppProvider({ children }: { children: ReactNode }) {
   const [loading, setLoading] = useState(true);
   const [profiles, setProfiles] = useState<LocalProfile[]>([]);
@@ -72,22 +106,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [theme, setThemeState] = useState<ThemePreference>(() => readCachedTheme());
   const [sidebarCollapsed, setSidebarCollapsedState] = useState(false);
   const [locked, setLocked] = useState(false);
-  const [activeWorkspaceId, setActiveWorkspaceIdState] = useState<string>(() => {
-    try {
-      return localStorage.getItem(WORKSPACE_KEY) ?? "__all__";
-    } catch {
-      return "__all__";
-    }
-  });
+  const [activeWorkspaceId, setActiveWorkspaceIdState] = useState<string>("__all__");
   const [error, setError] = useState<string | null>(null);
   const [unreadNotifications, setUnreadNotifications] = useState(0);
-  const [activeProjectId, setActiveProjectIdState] = useState<string>(() => {
-    try {
-      return localStorage.getItem(PROJECT_KEY) ?? "";
-    } catch {
-      return "";
-    }
-  });
+  const [activeProjectId, setActiveProjectIdState] = useState<string>("");
 
   const clearError = useCallback(() => setError(null), []);
 
@@ -125,6 +147,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
         applyTheme(settings.theme);
         setSidebarCollapsedState(settings.sidebarCollapsed);
         setActiveProfileId(settings.activeProfileId);
+        const sel = readSelection(settings.activeProfileId);
+        setActiveWorkspaceIdState(sel.workspaceId);
+        setActiveProjectIdState(sel.projectId);
         const list = await api.listProfiles();
         if (cancelled) return;
         setProfiles(list);
@@ -179,30 +204,44 @@ export function AppProvider({ children }: { children: ReactNode }) {
     [activeProfileId],
   );
 
-  const setActiveWorkspaceId = useCallback((id: string) => {
-    setActiveWorkspaceIdState(id);
-    try {
-      localStorage.setItem(WORKSPACE_KEY, id);
-    } catch {
-      /* storage unavailable */
-    }
-  }, []);
+  const setActiveWorkspaceId = useCallback(
+    (id: string) => {
+      setActiveWorkspaceIdState(id);
+      // Reconcile project into the new workspace scope immediately.
+      const next = reconcileSelection(workspaces, projects, {
+        workspaceId: id,
+        projectId: activeProjectId,
+      });
+      setActiveProjectIdState(next.projectId);
+      writeSelection(activeProfileId, {
+        workspaceId: id,
+        projectId: next.projectId,
+      });
+    },
+    [activeProfileId, workspaces, projects, activeProjectId],
+  );
 
-  const setActiveProjectId = useCallback((id: string) => {
-    setActiveProjectIdState(id);
-    try {
-      if (id) localStorage.setItem(PROJECT_KEY, id);
-      else localStorage.removeItem(PROJECT_KEY);
-    } catch {
-      /* storage unavailable */
-    }
-  }, []);
+  const setActiveProjectId = useCallback(
+    (id: string) => {
+      setActiveProjectIdState(id);
+      writeSelection(activeProfileId, {
+        workspaceId: activeWorkspaceId,
+        projectId: id,
+      });
+    },
+    [activeProfileId, activeWorkspaceId],
+  );
+
+  const scopedActiveProjects = useMemo(
+    () => activeScopedProjects(projects, activeWorkspaceId),
+    [projects, activeWorkspaceId],
+  );
 
   const activeProject = useMemo(() => {
-    const chosen = projects.find((p) => p.id === activeProjectId && p.status === "active");
+    const chosen = scopedActiveProjects.find((p) => p.id === activeProjectId);
     if (chosen) return chosen;
-    return projects.find((p) => p.status === "active") ?? null;
-  }, [projects, activeProjectId]);
+    return scopedActiveProjects[0] ?? null;
+  }, [scopedActiveProjects, activeProjectId]);
 
   const lockNow = useCallback(async () => {
     if (!activeProfileId) return;
@@ -236,6 +275,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
       setProjects([]);
       return;
     }
+    // Clear immediately on profile change so no foreign rows flash/render.
+    setWorkspaces([]);
+    setProjects([]);
     let cancelled = false;
     (async () => {
       try {
@@ -246,6 +288,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
         if (cancelled) return;
         setWorkspaces(ws);
         setProjects(proj);
+        const sel = readSelection(activeProfileId);
+        const next = reconcileSelection(ws, proj, sel);
+        setActiveWorkspaceIdState(next.workspaceId);
+        setActiveProjectIdState(next.projectId);
+        writeSelection(activeProfileId, next);
       } catch (err) {
         if (!cancelled) setError(toApiError(err).message);
       }
@@ -258,15 +305,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
   // ----------------------------------------------------------n actions
   const switchProfile = useCallback(async (profileId: string) => {
     await api.updateSettings({ activeProfileId: profileId });
+    // Clear foreign data synchronously before the new profile loads.
+    setWorkspaces([]);
+    setProjects([]);
     setActiveProfileId(profileId);
-    try {
-      localStorage.removeItem(WORKSPACE_KEY);
-      localStorage.removeItem(PROJECT_KEY);
-    } catch {
-      /* ignore */
-    }
-    setActiveWorkspaceIdState("__all__");
-    setActiveProjectIdState("");
+    const sel = readSelection(profileId);
+    setActiveWorkspaceIdState(sel.workspaceId);
+    setActiveProjectIdState(sel.projectId);
   }, []);
 
   const createProfile = useCallback(
@@ -289,7 +334,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
       await refreshProfiles();
       if (profileId === activeProfileId) {
         const settings = await api.getSettings();
+        setWorkspaces([]);
+        setProjects([]);
         setActiveProfileId(settings.activeProfileId);
+        const sel = readSelection(settings.activeProfileId);
+        setActiveWorkspaceIdState(sel.workspaceId);
+        setActiveProjectIdState(sel.projectId);
       }
     },
     [activeProfileId, refreshProfiles],
@@ -340,6 +390,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       activeProjectId,
       setActiveProjectId,
       activeProject,
+      scopedActiveProjects,
       unreadNotifications,
       refreshNotificationCount,
       locked,
@@ -371,6 +422,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       activeProjectId,
       setActiveProjectId,
       activeProject,
+      scopedActiveProjects,
       unreadNotifications,
       refreshNotificationCount,
       locked,

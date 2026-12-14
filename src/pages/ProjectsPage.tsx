@@ -37,10 +37,8 @@ export function ProjectsPage() {
   const toast = useToast();
   const profileId = app.activeProfile?.id;
   const [query, setQuery] = useState("");
-  const [workspaceFilter, setWorkspaceFilter] = useState<string>("__all__");
-  // Honor the topbar workspace switcher until the user overrides locally.
-  const [filterTouched, setFilterTouched] = useState(false);
-  const effectiveWorkspaceFilter = filterTouched ? workspaceFilter : app.activeWorkspaceId;
+  // Single source of truth: the global workspace selection (topbar).
+  const effectiveWorkspaceFilter = app.activeWorkspaceId;
   const [statusFilter, setStatusFilter] = useState<string>("__all__");
   const [createOpen, setCreateOpen] = useState(false);
   const [workspaceOpen, setWorkspaceOpen] = useState(false);
@@ -155,7 +153,7 @@ export function ProjectsPage() {
                 className="pl-8"
               />
             </div>
-            <Select value={effectiveWorkspaceFilter} onValueChange={(v) => { setFilterTouched(true); setWorkspaceFilter(v); }}>
+            <Select value={effectiveWorkspaceFilter} onValueChange={(v) => app.setActiveWorkspaceId(v)}>
               <SelectTrigger className="w-48" aria-label="Filter by workspace">
                 <SelectValue placeholder="All workspaces" />
               </SelectTrigger>

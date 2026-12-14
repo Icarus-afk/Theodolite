@@ -1,4 +1,4 @@
-import { useMemo, useState, type FormEvent } from "react";
+import {useState, type FormEvent} from "react";
 import { Code2, KeyRound, Loader2, Play, ShieldCheck, Trash2 } from "lucide-react";
 
 import { useApp } from "@/context/AppContext";
@@ -51,10 +51,7 @@ export function CodeSecurityPage() {
   const app = useApp();
   const toast = useToast();
   const profileId = app.activeProfile?.id;
-  const activeProjects = useMemo(
-    () => app.projects.filter((p) => p.status === "active"),
-    [app.projects],
-  );
+  const activeProjects = app.scopedActiveProjects;
   const effectiveProjectId = app.activeProject?.id ?? "";
 
   const [tool, setTool] = useState<string>("gitleaks");

@@ -63,12 +63,18 @@ pub async fn global_search(
     pool: &SqlitePool,
     profile_id: &str,
     query: &str,
+    workspace_filter: Option<&str>,
 ) -> AppResult<Vec<SearchResultItem>> {
     let q = query.trim();
     if q.is_empty() {
         return Ok(Vec::new());
     }
     crate::services::get_profile(pool, profile_id).await?;
+    if let Some(wid) = workspace_filter {
+        crate::services::get_workspace(pool, profile_id, wid).await?;
+    }
+    // Always present in SQL so bind order is stable; empty = no filter.
+    let ws_project_cond = " AND (? = '' OR p.workspace_id = ?)";
     let like = like_pattern(q);
     let fts = fts_query(q);
     let mut out: Vec<SearchResultItem> = Vec::new();
@@ -77,8 +83,7 @@ pub async fn global_search(
     let ws_rows = sqlx::query(
         "SELECT id, name, description FROM workspaces WHERE profile_id = ? \
          AND (lower(name) LIKE lower(?) ESCAPE '\\' OR lower(COALESCE(description,'')) LIKE lower(?) ESCAPE '\\') \
-         ORDER BY lower(name) ASC LIMIT 8",
-    )
+         ORDER BY lower(name) ASC LIMIT 8")
     .bind(profile_id)
     .bind(&like)
     .bind(&like)
@@ -100,15 +105,17 @@ pub async fn global_search(
 
     // --- projects (FTS, fallback LIKE) ---
     if let Some(m) = &fts {
-        let rows = sqlx::query(
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT p.id, p.workspace_id, p.name, p.slug, p.description, \
                     snippet(projects_fts, 2, '', '', '…', 12) AS snip \
              FROM projects_fts JOIN projects p ON p.rowid = projects_fts.rowid \
-             WHERE projects_fts MATCH ? AND p.profile_id = ? \
-             ORDER BY bm25(projects_fts) LIMIT 8",
-        )
+             WHERE projects_fts MATCH ? AND p.profile_id = ?{ws_project_cond} \
+             ORDER BY bm25(projects_fts) LIMIT 8"
+        )))
         .bind(m)
         .bind(profile_id)
+        .bind(workspace_filter.unwrap_or(""))
+        .bind(workspace_filter.unwrap_or(""))
         .fetch_all(pool)
         .await
         .unwrap_or_default();
@@ -135,13 +142,13 @@ pub async fn global_search(
     }
 
     // --- scope rules (LIKE on value; small per project but profile-wide) ---
-    let rule_rows = sqlx::query(
+    let rule_rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT sr.id, sr.project_id, p.workspace_id, sr.kind, sr.value, sr.effect, p.name AS project_name \
          FROM scope_rules sr JOIN projects p ON p.id = sr.project_id \
-         WHERE p.profile_id = ? AND lower(sr.value) LIKE lower(?) ESCAPE '\\' \
-         ORDER BY sr.value ASC LIMIT 8",
-    )
+         WHERE p.profile_id = ?{ws_project_cond} AND lower(sr.value) LIKE lower(?) ESCAPE '\\' \
+         ORDER BY sr.value ASC LIMIT 8")))
     .bind(profile_id)
+    .bind(workspace_filter.unwrap_or("")).bind(workspace_filter.unwrap_or(""))
     .bind(&like)
     .fetch_all(pool)
     .await?;
@@ -164,30 +171,34 @@ pub async fn global_search(
     // --- findings (FTS ranked; LIKE fallback when FTS yields nothing) ---
     let mut finding_rows = Vec::new();
     if let Some(m) = &fts {
-        finding_rows = sqlx::query(
+        finding_rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT f.id, f.project_id, f.title, f.severity, f.status, \
                     snippet(findings_fts, 1, '', '', '…', 14) AS snip \
              FROM findings_fts JOIN findings f ON f.rowid = findings_fts.rowid \
              JOIN projects p ON p.id = f.project_id \
-             WHERE findings_fts MATCH ? AND p.profile_id = ? \
-             ORDER BY bm25(findings_fts) LIMIT 12",
-        )
+             WHERE findings_fts MATCH ? AND p.profile_id = ?{ws_project_cond} \
+             ORDER BY bm25(findings_fts) LIMIT 12"
+        )))
         .bind(m)
         .bind(profile_id)
+        .bind(workspace_filter.unwrap_or(""))
+        .bind(workspace_filter.unwrap_or(""))
         .fetch_all(pool)
         .await
         .unwrap_or_default();
     }
     if finding_rows.is_empty() {
-        finding_rows = sqlx::query(
+        finding_rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT f.id, f.project_id, f.title, f.severity, f.status, f.description AS snip \
              FROM findings f JOIN projects p ON p.id = f.project_id \
-             WHERE p.profile_id = ? AND (lower(f.title) LIKE lower(?) ESCAPE '\\' \
+             WHERE p.profile_id = ?{ws_project_cond} AND (lower(f.title) LIKE lower(?) ESCAPE '\\' \
                 OR lower(COALESCE(f.description,'')) LIKE lower(?) ESCAPE '\\' \
                 OR lower(COALESCE(f.location,'')) LIKE lower(?) ESCAPE '\\') \
-             ORDER BY f.last_detected_at DESC LIMIT 12",
-        )
+             ORDER BY f.last_detected_at DESC LIMIT 12"
+        )))
         .bind(profile_id)
+        .bind(workspace_filter.unwrap_or(""))
+        .bind(workspace_filter.unwrap_or(""))
         .bind(&like)
         .bind(&like)
         .bind(&like)
@@ -214,27 +225,29 @@ pub async fn global_search(
     // --- assets (FTS ranked; LIKE fallback) ---
     let mut asset_rows = Vec::new();
     if let Some(m) = &fts {
-        asset_rows = sqlx::query(
+        asset_rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT a.id, a.project_id, a.canonical_value, a.asset_type, a.status \
              FROM assets_fts JOIN assets a ON a.rowid = assets_fts.rowid \
              JOIN projects p ON p.id = a.project_id \
-             WHERE assets_fts MATCH ? AND p.profile_id = ? \
-             ORDER BY bm25(assets_fts) LIMIT 12",
-        )
+             WHERE assets_fts MATCH ? AND p.profile_id = ?{ws_project_cond} \
+             ORDER BY bm25(assets_fts) LIMIT 12"
+        )))
         .bind(m)
         .bind(profile_id)
+        .bind(workspace_filter.unwrap_or(""))
+        .bind(workspace_filter.unwrap_or(""))
         .fetch_all(pool)
         .await
         .unwrap_or_default();
     }
     if asset_rows.is_empty() {
-        asset_rows = sqlx::query(
+        asset_rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT a.id, a.project_id, a.canonical_value, a.asset_type, a.status \
              FROM assets a JOIN projects p ON p.id = a.project_id \
-             WHERE p.profile_id = ? AND lower(a.canonical_value) LIKE lower(?) ESCAPE '\\' \
-             ORDER BY a.last_seen_at DESC LIMIT 12",
-        )
+             WHERE p.profile_id = ?{ws_project_cond} AND lower(a.canonical_value) LIKE lower(?) ESCAPE '\\' \
+             ORDER BY a.last_seen_at DESC LIMIT 12")))
         .bind(profile_id)
+        .bind(workspace_filter.unwrap_or("")).bind(workspace_filter.unwrap_or(""))
         .bind(&like)
         .fetch_all(pool)
         .await
@@ -256,29 +269,31 @@ pub async fn global_search(
     // --- scans (FTS on correlation/status/profile snapshot; LIKE fallback) ---
     let mut scan_rows = Vec::new();
     if let Some(m) = &fts {
-        scan_rows = sqlx::query(
+        scan_rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT s.id, s.project_id, s.correlation_id, s.status, s.created_at, \
                     s.profile_snapshot \
              FROM scans_fts JOIN scans s ON s.rowid = scans_fts.rowid \
              JOIN projects p ON p.id = s.project_id \
-             WHERE scans_fts MATCH ? AND p.profile_id = ? \
-             ORDER BY bm25(scans_fts) LIMIT 8",
-        )
+             WHERE scans_fts MATCH ? AND p.profile_id = ?{ws_project_cond} \
+             ORDER BY bm25(scans_fts) LIMIT 8"
+        )))
         .bind(m)
         .bind(profile_id)
+        .bind(workspace_filter.unwrap_or(""))
+        .bind(workspace_filter.unwrap_or(""))
         .fetch_all(pool)
         .await
         .unwrap_or_default();
     }
     if scan_rows.is_empty() {
-        scan_rows = sqlx::query(
+        scan_rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT s.id, s.project_id, s.correlation_id, s.status, s.created_at, s.profile_snapshot \
              FROM scans s JOIN projects p ON p.id = s.project_id \
-             WHERE p.profile_id = ? AND (lower(s.correlation_id) LIKE lower(?) ESCAPE '\\' \
+             WHERE p.profile_id = ?{ws_project_cond} AND (lower(s.correlation_id) LIKE lower(?) ESCAPE '\\' \
                 OR lower(s.status) LIKE lower(?) ESCAPE '\\') \
-             ORDER BY s.created_at DESC LIMIT 8",
-        )
+             ORDER BY s.created_at DESC LIMIT 8")))
         .bind(profile_id)
+        .bind(workspace_filter.unwrap_or("")).bind(workspace_filter.unwrap_or(""))
         .bind(&like)
         .bind(&like)
         .fetch_all(pool)

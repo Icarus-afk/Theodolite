@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import {useEffect, useRef, useState} from "react";
 import { useSearchParams } from "react-router-dom";
 import { listen } from "@tauri-apps/api/event";
 import { ChevronDown, ChevronRight, Loader2, Play, Radar, Square } from "lucide-react";
@@ -42,10 +42,7 @@ export function DiscoveryPage() {
   const app = useApp();
   const toast = useToast();
   const profileId = app.activeProfile?.id;
-  const activeProjects = useMemo(
-    () => app.projects.filter((p) => p.status === "active"),
-    [app.projects],
-  );
+  const activeProjects = app.scopedActiveProjects;
   const [searchParams] = useSearchParams();
   const [projectId, setProjectId] = useState(() => searchParams.get("project") ?? "");
   // Deep-linked project wins once; global context otherwise.

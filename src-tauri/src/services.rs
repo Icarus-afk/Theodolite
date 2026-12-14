@@ -1024,36 +1024,67 @@ pub async fn overview(
     pool: &SqlitePool,
     profile_id: &str,
     project_filter: Option<&str>,
+    workspace_filter: Option<&str>,
 ) -> AppResult<Overview> {
     get_profile(pool, profile_id).await?;
+    if let Some(wid) = workspace_filter {
+        get_workspace(pool, profile_id, wid).await?;
+    }
     if let Some(pid) = project_filter {
-        get_project(pool, profile_id, pid).await?;
+        let proj = get_project(pool, profile_id, pid).await?;
+        if let Some(wid) = workspace_filter {
+            if proj.workspace_id != wid {
+                return Err(AppError::Validation(
+                    "project does not belong to the selected workspace".into(),
+                ));
+            }
+        }
     }
 
-    // Optional project filter. The alias is an internal constant; the id is
-    // always bound as a parameter.
+    // Optional filters. Aliases are internal constants; ids are always
+    // bound as parameters. Workspace scoping goes through projects
+    // (every counted row joins projects, which carries workspace_id).
     let proj_cond = |alias: &str| -> String {
         match project_filter {
             Some(_) => format!(" AND {alias}.project_id = ?"),
             None => String::new(),
         }
     };
+    let ws_cond = |alias: &str| -> String {
+        match workspace_filter {
+            Some(_) => format!(" AND {alias}.workspace_id = ?"),
+            None => String::new(),
+        }
+    };
 
-    let workspace_count: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM workspaces WHERE profile_id = ?")
-            .bind(profile_id)
-            .fetch_one(pool)
-            .await?;
+    let workspace_count: i64 = match workspace_filter {
+        Some(wid) => {
+            sqlx::query_scalar("SELECT COUNT(*) FROM workspaces WHERE profile_id = ? AND id = ?")
+                .bind(profile_id)
+                .bind(wid)
+                .fetch_one(pool)
+                .await?
+        }
+        None => {
+            sqlx::query_scalar("SELECT COUNT(*) FROM workspaces WHERE profile_id = ?")
+                .bind(profile_id)
+                .fetch_one(pool)
+                .await?
+        }
+    };
     let project_count: i64 = {
-        let q = format!(
-            "SELECT COUNT(*) FROM projects WHERE profile_id = ?{}",
-            match project_filter {
-                Some(_) => " AND id = ?",
-                None => "",
-            }
-        );
+        let mut q = String::from("SELECT COUNT(*) FROM projects WHERE profile_id = ?");
+        if workspace_filter.is_some() {
+            q.push_str(" AND workspace_id = ?");
+        }
+        if project_filter.is_some() {
+            q.push_str(" AND id = ?");
+        }
         let mut query =
             sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(q.clone())).bind(profile_id);
+        if let Some(wid) = workspace_filter {
+            query = query.bind(wid);
+        }
         if let Some(pid) = project_filter {
             query = query.bind(pid);
         }
@@ -1063,12 +1094,16 @@ pub async fn overview(
     // Real grouped finding counts (severity + status), profile/project scoped.
     let (sev_counts, status_counts) = {
         let sev_sql = format!(
-            "SELECT f.severity, COUNT(*) FROM findings f JOIN projects p ON p.id = f.project_id WHERE p.profile_id = ?{} GROUP BY f.severity",
-            proj_cond("f")
+            "SELECT f.severity, COUNT(*) FROM findings f JOIN projects p ON p.id = f.project_id WHERE p.profile_id = ?{}{} GROUP BY f.severity",
+            proj_cond("f"),
+            ws_cond("p")
         );
         let mut sev_q = sqlx::query(sqlx::AssertSqlSafe(sev_sql.clone())).bind(profile_id);
         if let Some(pid) = project_filter {
             sev_q = sev_q.bind(pid);
+        }
+        if let Some(wid) = workspace_filter {
+            sev_q = sev_q.bind(wid);
         }
         let sev_rows = sev_q.fetch_all(pool).await.unwrap_or_default();
         let mut sev = SeverityCounts::default();
@@ -1084,12 +1119,16 @@ pub async fn overview(
             }
         }
         let st_sql = format!(
-            "SELECT f.status, COUNT(*) FROM findings f JOIN projects p ON p.id = f.project_id WHERE p.profile_id = ?{} GROUP BY f.status",
-            proj_cond("f")
+            "SELECT f.status, COUNT(*) FROM findings f JOIN projects p ON p.id = f.project_id WHERE p.profile_id = ?{}{} GROUP BY f.status",
+            proj_cond("f"),
+            ws_cond("p")
         );
         let mut st_q = sqlx::query(sqlx::AssertSqlSafe(st_sql.clone())).bind(profile_id);
         if let Some(pid) = project_filter {
             st_q = st_q.bind(pid);
+        }
+        if let Some(wid) = workspace_filter {
+            st_q = st_q.bind(wid);
         }
         let st_rows = st_q.fetch_all(pool).await.unwrap_or_default();
         let mut st = FindingStatusCounts::default();
@@ -1109,44 +1148,57 @@ pub async fn overview(
     };
 
     let findings_total: i64 = {
-        let q = format!("SELECT COUNT(*) FROM findings f JOIN projects p ON p.id = f.project_id WHERE p.profile_id = ?{}", proj_cond("f"));
+        let q = format!("SELECT COUNT(*) FROM findings f JOIN projects p ON p.id = f.project_id WHERE p.profile_id = ?{}{}", proj_cond("f"), ws_cond("p"));
         let mut query =
             sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(q.clone())).bind(profile_id);
         if let Some(pid) = project_filter {
             query = query.bind(pid);
+        }
+        if let Some(wid) = workspace_filter {
+            query = query.bind(wid);
         }
         query.fetch_one(pool).await?
     };
 
     let asset_count: i64 = {
-        let q = format!("SELECT COUNT(*) FROM assets a JOIN projects p ON p.id = a.project_id WHERE p.profile_id = ?{}", proj_cond("a"));
+        let q = format!("SELECT COUNT(*) FROM assets a JOIN projects p ON p.id = a.project_id WHERE p.profile_id = ?{}{}", proj_cond("a"), ws_cond("p"));
         let mut query =
             sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(q.clone())).bind(profile_id);
         if let Some(pid) = project_filter {
             query = query.bind(pid);
         }
+        if let Some(wid) = workspace_filter {
+            query = query.bind(wid);
+        }
         query.fetch_one(pool).await?
     };
 
     let scan_count: i64 = {
-        let q = format!("SELECT COUNT(*) FROM scans s JOIN projects p ON p.id = s.project_id WHERE p.profile_id = ?{}", proj_cond("s"));
+        let q = format!("SELECT COUNT(*) FROM scans s JOIN projects p ON p.id = s.project_id WHERE p.profile_id = ?{}{}", proj_cond("s"), ws_cond("p"));
         let mut query =
             sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(q.clone())).bind(profile_id);
         if let Some(pid) = project_filter {
             query = query.bind(pid);
+        }
+        if let Some(wid) = workspace_filter {
+            query = query.bind(wid);
         }
         query.fetch_one(pool).await?
     };
     let failed_scan_count: i64 = {
         let q = format!(
             "SELECT COUNT(*) FROM scans s JOIN projects p ON p.id = s.project_id \
-             WHERE p.profile_id = ? AND s.status IN ('failed','completed_with_errors'){}",
-            proj_cond("s")
+             WHERE p.profile_id = ? AND s.status IN ('failed','completed_with_errors'){}{}",
+            proj_cond("s"),
+            ws_cond("p")
         );
         let mut query =
             sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(q.clone())).bind(profile_id);
         if let Some(pid) = project_filter {
             query = query.bind(pid);
+        }
+        if let Some(wid) = workspace_filter {
+            query = query.bind(wid);
         }
         query.fetch_one(pool).await?
     };
@@ -1156,12 +1208,16 @@ pub async fn overview(
         let q = format!(
             "SELECT s.id, s.project_id, p.name AS project_name, s.status, s.started_at, s.finished_at, s.created_at \
              FROM scans s JOIN projects p ON p.id = s.project_id \
-             WHERE p.profile_id = ?{} ORDER BY s.created_at DESC LIMIT 10",
-            proj_cond("s")
+             WHERE p.profile_id = ?{}{} ORDER BY s.created_at DESC LIMIT 10",
+            proj_cond("s"),
+            ws_cond("p")
         );
         let mut query = sqlx::query(sqlx::AssertSqlSafe(q.clone())).bind(profile_id);
         if let Some(pid) = project_filter {
             query = query.bind(pid);
+        }
+        if let Some(wid) = workspace_filter {
+            query = query.bind(wid);
         }
         let rows = query.fetch_all(pool).await?;
         rows.into_iter()
@@ -1177,16 +1233,30 @@ pub async fn overview(
             .collect()
     };
 
-    // Recent changes: latest audit events for this profile.
+    // Recent changes: latest audit events for this profile (workspace-scoped
+    // via the project join when a workspace filter is active; profile-level
+    // events without a project are excluded in that mode).
     let recent_changes: Vec<RecentChange> = {
-        let rows = sqlx::query(
-            "SELECT a.action, a.entity_type, a.entity_id, a.details, a.created_at, p.id AS project_id, p.name AS project_name \
-             FROM audit_events a \
-             LEFT JOIN projects p ON p.id = a.entity_id \
-             WHERE a.profile_id = ? ORDER BY a.created_at DESC LIMIT 10",
-        )
-        .bind(profile_id)
-        .fetch_all(pool)
+        let rows = if workspace_filter.is_some() {
+            sqlx::query(
+                "SELECT a.action, a.entity_type, a.entity_id, a.details, a.created_at, p.id AS project_id, p.name AS project_name \
+                 FROM audit_events a \
+                 JOIN projects p ON p.id = a.entity_id \
+                 WHERE a.profile_id = ? AND p.workspace_id = ? ORDER BY a.created_at DESC LIMIT 10",
+            )
+            .bind(profile_id)
+            .bind(workspace_filter.unwrap_or(""))
+            .fetch_all(pool)
+        } else {
+            sqlx::query(
+                "SELECT a.action, a.entity_type, a.entity_id, a.details, a.created_at, p.id AS project_id, p.name AS project_name \
+                 FROM audit_events a \
+                 LEFT JOIN projects p ON p.id = a.entity_id \
+                 WHERE a.profile_id = ? ORDER BY a.created_at DESC LIMIT 10",
+            )
+            .bind(profile_id)
+            .fetch_all(pool)
+        }
         .await?;
         rows.into_iter()
             .map(|r| {

@@ -356,8 +356,17 @@ pub async fn get_overview(
     state: State<'_, AppState>,
     profile_id: String,
     project_id: Option<String>,
+    workspace_id: Option<String>,
 ) -> CmdResult<Overview> {
-    map_err(services::overview(&state.db.pool, &profile_id, project_id.as_deref()).await)
+    map_err(
+        services::overview(
+            &state.db.pool,
+            &profile_id,
+            project_id.as_deref(),
+            workspace_id.as_deref(),
+        )
+        .await,
+    )
 }
 
 #[tauri::command]
@@ -400,8 +409,17 @@ pub async fn global_search(
     state: State<'_, AppState>,
     profile_id: String,
     query: String,
+    workspace_id: Option<String>,
 ) -> CmdResult<Vec<SearchResultItem>> {
-    map_err(crate::search_svc::global_search(&state.db.pool, &profile_id, &query).await)
+    map_err(
+        crate::search_svc::global_search(
+            &state.db.pool,
+            &profile_id,
+            &query,
+            workspace_id.as_deref(),
+        )
+        .await,
+    )
 }
 
 #[tauri::command]

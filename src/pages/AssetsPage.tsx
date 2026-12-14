@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import {useEffect, useState} from "react";
 import { useSearchParams } from "react-router-dom";
 import { Globe, Search } from "lucide-react";
 
@@ -75,10 +75,7 @@ function assetTypeLabel(t: string): string {
 export function AssetsPage() {
   const app = useApp();
   const profileId = app.activeProfile?.id;
-  const activeProjects = useMemo(
-    () => app.projects.filter((p) => p.status === "active"),
-    [app.projects],
-  );
+  const activeProjects = app.scopedActiveProjects;
   const [searchParams] = useSearchParams();
   const [projectId, setProjectId] = useState(() => searchParams.get("project") ?? "");
   useEffect(() => { const dp = searchParams.get("project"); if (dp) app.setActiveProjectId(dp); // eslint-disable-next-line react-hooks/exhaustive-deps

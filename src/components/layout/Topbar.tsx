@@ -122,8 +122,7 @@ export function Topbar({
               <DropdownMenuContent align="end" className="w-64">
                 <DropdownMenuLabel>Active project</DropdownMenuLabel>
                 <DropdownMenuSeparator />
-                {app.projects
-                  .filter((pr) => pr.status === "active")
+                {app.scopedActiveProjects
                   .map((pr) => {
                     const isActive = pr.id === app.activeProject?.id;
                     return (

@@ -137,10 +137,12 @@ async fn profiles_cannot_see_each_others_data() {
         .is_err());
 
     // Overview for Ben is empty; Ana's counts are hers alone.
-    let ben_overview = services::overview(&pool, &ben.id, None).await.unwrap();
+    let ben_overview = services::overview(&pool, &ben.id, None, None)
+        .await
+        .unwrap();
     assert_eq!(ben_overview.counts.workspace_count, 0);
     assert_eq!(ben_overview.counts.project_count, 0);
-    let ana_overview = services::overview(&pool, &ana, None).await.unwrap();
+    let ana_overview = services::overview(&pool, &ana, None, None).await.unwrap();
     assert_eq!(ana_overview.counts.workspace_count, 1);
     assert_eq!(ana_overview.counts.project_count, 1);
 }
@@ -475,33 +477,38 @@ async fn global_search_finds_workspaces_projects_and_rules() {
     .await
     .unwrap();
 
-    let by_project = services::global_search(&pool, &profile, "acme portal")
-        .await
-        .unwrap();
+    let by_project =
+        theodolite_lib::search_svc::global_search(&pool, &profile, "acme portal", None)
+            .await
+            .unwrap();
     assert!(by_project
         .iter()
         .any(|r| r.kind == "project" && r.title == "Acme Portal"));
 
-    let by_ws = services::global_search(&pool, &profile, "client")
+    let by_ws = theodolite_lib::search_svc::global_search(&pool, &profile, "client", None)
         .await
         .unwrap();
     assert!(by_ws.iter().any(|r| r.kind == "workspace"));
 
-    let by_rule = services::global_search(&pool, &profile, "acme.example")
+    let by_rule = theodolite_lib::search_svc::global_search(&pool, &profile, "acme.example", None)
         .await
         .unwrap();
     assert!(by_rule.iter().any(|r| r.kind == "scope_rule"));
 
     // Empty query -> no results (UI shows hints instead).
-    assert!(services::global_search(&pool, &profile, "  ")
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(
+        theodolite_lib::search_svc::global_search(&pool, &profile, "  ", None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 
     // Another profile finds none of this.
     let other = services::create_profile(&pool, "Outsider").await.unwrap();
-    assert!(services::global_search(&pool, &other.id, "acme")
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(
+        theodolite_lib::search_svc::global_search(&pool, &other.id, "acme", None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }

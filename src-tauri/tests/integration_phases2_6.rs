@@ -787,7 +787,9 @@ async fn fingerprint_persists_technologies_and_overview_counts_are_real() {
     findings_svc::ingest_finding(&pool, &project, None, "test", &nf, None)
         .await
         .unwrap();
-    let overview = services::overview(&pool, &profile, None).await.unwrap();
+    let overview = services::overview(&pool, &profile, None, None)
+        .await
+        .unwrap();
     assert_eq!(overview.counts.findings_total, 1);
     assert_eq!(overview.counts.findings_by_severity.high, 1);
     assert_eq!(overview.counts.findings_by_status.new, 1);
@@ -1093,6 +1095,134 @@ async fn pdf_report_generates_real_pdf_artifact() {
         .await
         .unwrap();
     assert!(std::fs::read(&dest).unwrap().starts_with(b"%PDF"));
+}
+
+/// Isolation: overview + search are workspace-scoped; mismatched
+/// workspace/project pairs are rejected; foreign workspaces refuse.
+#[tokio::test]
+async fn workspace_isolation_overview_and_search() {
+    let (pool, _dir) = fresh_pool().await;
+    let profile = services::create_profile(&pool, "Iso User").await.unwrap();
+    let ws_a = services::create_workspace(&pool, &profile.id, "Alpha WS", None)
+        .await
+        .unwrap();
+    let ws_b = services::create_workspace(&pool, &profile.id, "Beta WS", None)
+        .await
+        .unwrap();
+    let pa = services::create_project(&pool, &profile.id, &ws_a.id, "Alpha Proj", None, &[])
+        .await
+        .unwrap();
+    let pb = services::create_project(&pool, &profile.id, &ws_b.id, "Beta Proj", None, &[])
+        .await
+        .unwrap();
+
+    // One asset + finding per project.
+    for (proj, host) in [(&pa.id, "alpha.example.com"), (&pb.id, "beta.example.com")] {
+        let aid = assets_svc::upsert_asset(
+            &pool,
+            proj,
+            None,
+            &UpsertInput {
+                asset_type: "hostname".into(),
+                canonical_value: host.into(),
+                display_name: None,
+                status: "active".into(),
+                source: "test".into(),
+                metadata: json!({}),
+                relationship: None,
+            },
+        )
+        .await
+        .unwrap();
+        let nf = theodolite_lib::engines::NormalizedFinding {
+            title: format!("Issue on {host}"),
+            description: None,
+            category: Some("web_security".into()),
+            severity: "high".into(),
+            scanner_severity: Some("high".into()),
+            confidence: "high".into(),
+            affected_asset_type: Some("hostname".into()),
+            affected_asset_value: Some(host.into()),
+            location: None,
+            remediation: None,
+            external_refs: vec![],
+            evidence: vec![],
+            metadata: json!({}),
+        };
+        findings_svc::ingest_finding(&pool, proj, None, "test", &nf, Some(&aid))
+            .await
+            .unwrap();
+    }
+
+    // Unscoped overview sees both projects' data.
+    let all = services::overview(&pool, &profile.id, None, None)
+        .await
+        .unwrap();
+    assert_eq!(all.counts.project_count, 2);
+    assert_eq!(all.counts.findings_total, 2);
+    assert_eq!(all.counts.asset_count, 2);
+
+    // Workspace-scoped overview sees only that workspace.
+    let only_a = services::overview(&pool, &profile.id, None, Some(&ws_a.id))
+        .await
+        .unwrap();
+    assert_eq!(only_a.counts.workspace_count, 1);
+    assert_eq!(only_a.counts.project_count, 1);
+    assert_eq!(only_a.counts.findings_total, 1);
+    assert_eq!(only_a.counts.asset_count, 1);
+
+    // Mismatched pair rejected.
+    assert!(
+        services::overview(&pool, &profile.id, Some(&pb.id), Some(&ws_a.id))
+            .await
+            .is_err()
+    );
+
+    // Foreign workspace refused.
+    let other = services::create_profile(&pool, "Outsider").await.unwrap();
+    assert!(services::overview(&pool, &other.id, None, Some(&ws_a.id))
+        .await
+        .is_err());
+
+    // Search scoped: beta host invisible under Alpha workspace.
+    let hits_a = theodolite_lib::search_svc::global_search(
+        &pool,
+        &profile.id,
+        "beta example",
+        Some(&ws_a.id),
+    )
+    .await
+    .unwrap();
+    assert!(
+        !hits_a.iter().any(|h| h.title.contains("beta")),
+        "beta leaked into Alpha scope: {:?}",
+        hits_a.iter().map(|h| h.title.clone()).collect::<Vec<_>>()
+    );
+    let hits_a2 = theodolite_lib::search_svc::global_search(
+        &pool,
+        &profile.id,
+        "alpha example",
+        Some(&ws_a.id),
+    )
+    .await
+    .unwrap();
+    assert!(hits_a2
+        .iter()
+        .any(|h| h.title.contains("alpha.example.com")));
+    let hits_all =
+        theodolite_lib::search_svc::global_search(&pool, &profile.id, "beta example", None)
+            .await
+            .unwrap();
+    assert!(hits_all
+        .iter()
+        .any(|h| h.title.contains("beta.example.com")));
+
+    // Foreign workspace search refused.
+    assert!(
+        theodolite_lib::search_svc::global_search(&pool, &other.id, "alpha", Some(&ws_a.id))
+            .await
+            .is_err()
+    );
 }
 
 /// CVE page backend: category-filtered lists/facets return only CVE
@@ -1548,7 +1678,7 @@ async fn fts_global_and_list_search_find_and_rank() {
     .unwrap();
 
     // Global search: multi-word FTS across findings.
-    let hits = theodolite_lib::search_svc::global_search(&pool, &profile, "strict transport")
+    let hits = theodolite_lib::search_svc::global_search(&pool, &profile, "strict transport", None)
         .await
         .unwrap();
     assert!(
@@ -1561,7 +1691,7 @@ async fn fts_global_and_list_search_find_and_rank() {
     assert!(hits.iter().all(|h| h.kind != "finding" || h.id == fid1));
 
     // Global search: asset host token.
-    let hits = theodolite_lib::search_svc::global_search(&pool, &profile, "db example")
+    let hits = theodolite_lib::search_svc::global_search(&pool, &profile, "db example", None)
         .await
         .unwrap();
     assert!(
@@ -1611,11 +1741,11 @@ async fn fts_global_and_list_search_find_and_rank() {
         .execute(&pool)
         .await
         .unwrap();
-    let hits = theodolite_lib::search_svc::global_search(&pool, &profile, "renamed")
+    let hits = theodolite_lib::search_svc::global_search(&pool, &profile, "renamed", None)
         .await
         .unwrap();
     assert!(hits.iter().any(|h| h.kind == "finding" && h.id == fid2));
-    let gone = theodolite_lib::search_svc::global_search(&pool, &profile, "verbose")
+    let gone = theodolite_lib::search_svc::global_search(&pool, &profile, "verbose", None)
         .await
         .unwrap();
     assert!(
@@ -1625,7 +1755,7 @@ async fn fts_global_and_list_search_find_and_rank() {
 
     // Profile isolation: another profile sees nothing.
     let other = services::create_profile(&pool, "Other User").await.unwrap();
-    let hits = theodolite_lib::search_svc::global_search(&pool, &other.id, "strict")
+    let hits = theodolite_lib::search_svc::global_search(&pool, &other.id, "strict", None)
         .await
         .unwrap();
     assert!(hits.iter().all(|h| h.kind != "finding"));

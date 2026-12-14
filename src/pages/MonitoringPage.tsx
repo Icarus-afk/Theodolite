@@ -1,4 +1,4 @@
-import { useMemo, useState, type FormEvent } from "react";
+import {useState, type FormEvent} from "react";
 import { BellRing, Check, Loader2, Pause, Play, Plus, Trash2 } from "lucide-react";
 
 import { useApp } from "@/context/AppContext";
@@ -43,10 +43,7 @@ export function MonitoringPage() {
   const app = useApp();
   const toast = useToast();
   const profileId = app.activeProfile?.id;
-  const activeProjects = useMemo(
-    () => app.projects.filter((p) => p.status === "active"),
-    [app.projects],
-  );
+  const activeProjects = app.scopedActiveProjects;
   const [createOpen, setCreateOpen] = useState(false);
   const [pendingDelete, setPendingDelete] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
