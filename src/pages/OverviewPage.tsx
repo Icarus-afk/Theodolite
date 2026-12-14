@@ -57,7 +57,7 @@ export function OverviewPage() {
 
   const queueReq = useAsync(
     async () => {
-      if (!profileId) return null;
+      if (!profileId || !app.selectionReady || !projectId) return null;
       const [crit, high] = await Promise.all([
         api.listFindings(profileId, {
           projectId,
@@ -76,7 +76,7 @@ export function OverviewPage() {
       ]);
       return [...crit[0], ...high[0]];
     },
-    [profileId, projectId],
+    [profileId, projectId, app.selectionReady],
   );
 
   useScanLiveRefresh(async () => {

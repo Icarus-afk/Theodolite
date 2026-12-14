@@ -44,15 +44,14 @@ export function DiscoveryPage() {
   const profileId = app.activeProfile?.id;
   const activeProjects = app.scopedActiveProjects;
   const [searchParams] = useSearchParams();
-  const [projectId, setProjectId] = useState(() => searchParams.get("project") ?? "");
-  // Deep-linked project wins once; global context otherwise.
+  // Deep link syncs global selection once; no local override afterwards.
   useEffect(() => { const dp = searchParams.get("project"); if (dp) app.setActiveProjectId(dp); // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
   const [startOpen, setStartOpen] = useState(false);
   const [expandedScan, setExpandedScan] = useState<string | null>(null);
   const [stagesByScan, setStagesByScan] = useState<Record<string, ScanStage[]>>({});
 
-  const effectiveProjectId = projectId || app.activeProject?.id || "";
+  const effectiveProjectId = app.selectionReady ? (app.activeProject?.id ?? "") : "";
   const project = app.projects.find((p) => p.id === effectiveProjectId);
 
   const { data, error, loading, refetch } = useAsync(
@@ -63,7 +62,7 @@ export function DiscoveryPage() {
     [profileId, effectiveProjectId],
   );
 
-  const scans = data?.[0] ?? [];
+  const scans = app.selectionReady ? (data?.[0] ?? []) : [];
   const refetchRef = useRef(refetch);
   refetchRef.current = refetch;
   const expandedScanRef = useRef<string | null>(null);
@@ -198,7 +197,7 @@ export function DiscoveryPage() {
             <ProjectPicker
               projects={activeProjects}
               value={effectiveProjectId}
-              onChange={(id) => { setProjectId(id); app.setActiveProjectId(id); }}
+              onChange={(id) => { app.setActiveProjectId(id); }}
             />
             <Button
               size="sm"

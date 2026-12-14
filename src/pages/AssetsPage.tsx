@@ -77,7 +77,7 @@ export function AssetsPage() {
   const profileId = app.activeProfile?.id;
   const activeProjects = app.scopedActiveProjects;
   const [searchParams] = useSearchParams();
-  const [projectId, setProjectId] = useState(() => searchParams.get("project") ?? "");
+  // Deep link syncs global selection once; no local override afterwards.
   useEffect(() => { const dp = searchParams.get("project"); if (dp) app.setActiveProjectId(dp); // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
   const [typeFilter, setTypeFilter] = useState<string>("__all__");
@@ -92,7 +92,7 @@ export function AssetsPage() {
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
 
-  const effectiveProjectId = projectId || app.activeProject?.id || "";
+  const effectiveProjectId = app.selectionReady ? (app.activeProject?.id ?? "") : "";
 
   const { data, error, loading, refetch } = useAsync(
     async () => {
@@ -122,8 +122,8 @@ export function AssetsPage() {
     await Promise.all([refetch(), facetsReq.refetch()]);
   }, false);
 
-  const assets = data?.[0] ?? [];
-  const total = data?.[1] ?? 0;
+  const assets = app.selectionReady ? (data?.[0] ?? []) : [];
+  const total = app.selectionReady ? (data?.[1] ?? 0) : 0;
   const pageCount = Math.max(1, Math.ceil(total / pageSize));
   const facets = facetsReq.data;
 
@@ -160,7 +160,6 @@ export function AssetsPage() {
             projects={activeProjects}
             value={effectiveProjectId}
             onChange={(id) => {
-              setProjectId(id);
               app.setActiveProjectId(id);
               setPage(0);
             }}

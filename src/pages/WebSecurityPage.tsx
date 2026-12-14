@@ -64,7 +64,7 @@ export function WebSecurityPage() {
 
   const { data, error, loading, refetch } = useAsync(
     async () => {
-      if (!profileId || !effectiveProjectId) return null;
+      if (!profileId || !app.selectionReady || !effectiveProjectId) return null;
       return api.listFindings(profileId, {
         projectId: effectiveProjectId,
         severity: severity === "__all__" ? null : severity,
@@ -74,11 +74,11 @@ export function WebSecurityPage() {
         offset: page * pageSize,
       });
     },
-    [profileId, effectiveProjectId, severity, statusParam, debounced, page, pageSize],
+    [profileId, effectiveProjectId, app.selectionReady, severity, statusParam, debounced, page, pageSize],
   );
   const facetsReq = useAsync(
     async () => {
-      if (!profileId || !effectiveProjectId) return null;
+      if (!profileId || !app.selectionReady || !effectiveProjectId) return null;
       return api.getFindingFacets(profileId, {
         projectId: effectiveProjectId,
         severity: severity === "__all__" ? null : severity,
@@ -86,7 +86,7 @@ export function WebSecurityPage() {
         query: debounced,
       });
     },
-    [profileId, effectiveProjectId, severity, statusParam, debounced],
+    [profileId, effectiveProjectId, app.selectionReady, severity, statusParam, debounced],
   );
 
   useScanLiveRefresh(async () => {
@@ -94,10 +94,10 @@ export function WebSecurityPage() {
   }, false);
 
   const allFindings: Finding[] = useMemo(
-    () => data?.[0] ?? [],
-    [data],
+    () => (app.selectionReady ? (data?.[0] ?? []) : []),
+    [data, app.selectionReady],
   );
-  const total = data?.[1] ?? 0;
+  const total = app.selectionReady ? (data?.[1] ?? 0) : 0;
   const facets = facetsReq.data;
   const pageCount = Math.max(1, Math.ceil(total / pageSize));
 

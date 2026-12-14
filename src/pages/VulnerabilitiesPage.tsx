@@ -67,11 +67,19 @@ export function VulnerabilitiesPage() {
   const statusParam =
     statusPreset === "open" ? null : statusPreset === "__all__" ? null : statusPreset;
 
+  // Fail closed: never query profile-wide (projectId=null) just because
+  // the global selection has not resolved yet, and never keep showing
+  // another scope's rows after the scope changes.
+  const scopedProjectId = app.activeProject?.id ?? null;
+  const selectionReady = app.selectionReady && !!scopedProjectId;
+  const effectiveProjectId =
+    projectFilter === "__all__" ? scopedProjectId : projectFilter;
+
   const { data, error, loading, refetch } = useAsync(
     async () => {
-      if (!profileId) return null;
+      if (!profileId || !effectiveProjectId) return null;
       return api.listFindings(profileId, {
-        projectId: projectFilter === "__all__" ? (app.activeProject?.id ?? null) : projectFilter,
+        projectId: effectiveProjectId,
         severity: severity === "__all__" ? null : severity,
         status: statusParam,
         query: debounced,
@@ -79,28 +87,32 @@ export function VulnerabilitiesPage() {
         offset: page * pageSize,
       });
     },
-    [profileId, severity, statusParam, projectFilter, debounced, page, pageSize, app.activeProject?.id],
+    [profileId, effectiveProjectId, severity, statusParam, debounced, page, pageSize],
   );
 
   const facetsReq = useAsync(
     async () => {
-      if (!profileId) return null;
+      if (!profileId || !effectiveProjectId) return null;
       return api.getFindingFacets(profileId, {
-        projectId: projectFilter === "__all__" ? (app.activeProject?.id ?? null) : projectFilter,
+        projectId: effectiveProjectId,
         severity: severity === "__all__" ? null : severity,
         status: statusParam,
         query: debounced,
       });
     },
-    [profileId, severity, statusParam, projectFilter, debounced, app.activeProject?.id],
+    [profileId, effectiveProjectId, severity, statusParam, debounced],
   );
 
   useScanLiveRefresh(async () => {
     await Promise.all([refetch(), facetsReq.refetch()]);
   }, false);
 
-  const findings = useMemo(() => data?.[0] ?? [], [data]);
-  const total = data?.[1] ?? 0;
+  // Drop stale rows immediately when scope changes (before refetch lands).
+  const findings = useMemo(
+    () => (!selectionReady ? [] : (data?.[0] ?? [])),
+    [data, selectionReady],
+  );
+  const total = selectionReady ? (data?.[1] ?? 0) : 0;
   const facets = facetsReq.data;
   const pageCount = Math.max(1, Math.ceil(total / pageSize));
 
@@ -281,7 +293,7 @@ export function VulnerabilitiesPage() {
           </SelectTrigger>
           <SelectContent>
             <SelectItem value="__all__">All projects</SelectItem>
-            {app.projects.map((p) => (
+            {app.scopedActiveProjects.map((p) => (
               <SelectItem key={p.id} value={p.id}>{p.name}</SelectItem>
             ))}
           </SelectContent>

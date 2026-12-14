@@ -288,6 +288,46 @@ async fn run_scan_inner(
         }
     }
 
+    // Seed from the project's stored inventory so stage subsets
+    // (e.g. template_checks alone, or port_scan without dns_resolve in
+    // this run) still have real targets from prior scans. Scope-pinned
+    // snapshot governs; capped for sanity at large-inventory scale.
+    let stored = load_stored_inventory(pool, req).await;
+    let mut seeded_hosts = 0usize;
+    let mut seeded_ips = 0usize;
+    let mut seeded_urls = 0usize;
+    for h in stored.hosts {
+        if !inventory_hosts.contains(&h) {
+            inventory_hosts.push(h);
+            seeded_hosts += 1;
+        }
+    }
+    for ip in stored.ips {
+        if !inventory_ips.contains(&ip) {
+            inventory_ips.push(ip);
+            seeded_ips += 1;
+        }
+    }
+    for u in stored.urls {
+        if !inventory_urls.contains(&u) {
+            inventory_urls.push(u);
+            seeded_urls += 1;
+        }
+    }
+    if seeded_hosts + seeded_ips + seeded_urls > 0 {
+        let _ = crate::scans_svc::append_log(
+            pool,
+            &req.scan_id,
+            &req.project_id,
+            "scan",
+            "info",
+            &format!(
+                "seeded inventory from project assets: {seeded_hosts} host(s), {seeded_ips} IP(s), {seeded_urls} URL(s) (scope-filtered, capped)"
+            ),
+        )
+        .await;
+    }
+
     let mut total_obs = 0usize;
     let mut total_findings = 0usize;
     let mut new_findings = 0usize;
@@ -689,7 +729,10 @@ async fn run_stage(
                     findings: 0,
                     new_findings: 0,
                     finding_ids: Vec::new(),
-                    notes: vec!["no in-scope web URLs to check (run http_probe first)".into()],
+                    notes: vec![format!(
+                        "no in-scope web URLs to check ({} host(s) known; run http_probe first, or check scope/seeded inventory)",
+                        inventory_hosts.len()
+                    )],
                     failed: None,
                 });
             }
@@ -830,6 +873,7 @@ async fn run_stage(
                         for o in &out.observations {
                             persist_observation(pool, req, o).await?;
                             observations += 1;
+                            thread_port_observation(o, inventory_hosts, inventory_ips, inventory_urls);
                         }
                         notes.extend(out.notes);
                     }
@@ -854,6 +898,7 @@ async fn run_stage(
                 for o in &out.observations {
                     persist_observation(pool, req, o).await?;
                     observations += 1;
+                    thread_port_observation(o, inventory_hosts, inventory_ips, inventory_urls);
                 }
                 notes.extend(out.notes);
                 return Ok(StageOutcome {
@@ -865,10 +910,17 @@ async fn run_stage(
                     failed: None,
                 });
             }
-            // Honest per-batch coverage note when nmap reported nothing.
+            // Honest coverage note: distinguish "probed, all closed"
+            // from "nothing to probe" and "nmap said nothing".
             if observations == 0 {
                 notes.push(format!(
-                    "port scan covered {} target(s) (top {top_ports} ports, batches of {batch_size}); no open ports reported",
+                    "nmap finished: {} target(s) probed (top {top_ports} ports, batches of {batch_size}), no open ports reported — 0 observations means every probed port was closed/filtered, not that the stage was skipped",
+                    targets.len()
+                ));
+            } else {
+                notes.push(format!(
+                    "port scan: {} observation(s) across {} target(s) (top {top_ports} ports)",
+                    observations,
                     targets.len()
                 ));
             }
@@ -893,7 +945,10 @@ async fn run_stage(
                     findings: 0,
                     new_findings: 0,
                     finding_ids: Vec::new(),
-                    notes: vec!["no in-scope seed URLs to crawl".into()],
+                    notes: vec![format!(
+                        "no in-scope seed URLs to crawl ({} URL(s) known; run http_probe first)",
+                        inventory_urls.len()
+                    )],
                     failed: None,
                 });
             }
@@ -986,7 +1041,10 @@ async fn run_stage(
                     findings: 0,
                     new_findings: 0,
                     finding_ids: Vec::new(),
-                    notes: vec!["no in-scope URLs for template checks".into()],
+                    notes: vec![format!(
+                        "no in-scope URLs for template checks ({} URL(s) known; run http_probe first — template checks need live web URLs, not bare hosts)",
+                        inventory_urls.len()
+                    )],
                     failed: None,
                 });
             }
@@ -1039,6 +1097,98 @@ async fn run_stage(
             }
         }
         other => Err(AppError::Validation(format!("unknown scan stage: {other}"))),
+    }
+}
+
+struct StoredInventory {
+    hosts: Vec<String>,
+    ips: Vec<String>,
+    urls: Vec<String>,
+}
+
+/// Load scope-filtered prior assets so any stage subset has targets.
+/// Caps: 2000 hosts / 1000 IPs / 1000 URLs (recent first). Bare hosts are
+/// NOT fabricated into URLs here — http_probe owns URL derivation — but
+/// stored web_application/url assets seed later stages directly.
+async fn load_stored_inventory(pool: &SqlitePool, req: &ScanRequest) -> StoredInventory {
+    let mut out = StoredInventory { hosts: Vec::new(), ips: Vec::new(), urls: Vec::new() };
+    let rows: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT asset_type, canonical_value, COALESCE(status,'') FROM assets \
+         WHERE project_id = ? ORDER BY last_seen_at DESC LIMIT 5000",
+    )
+    .bind(&req.project_id)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+    for (asset_type, value, _status) in rows {
+        match asset_type.as_str() {
+            "hostname" | "domain" => {
+                if out.hosts.len() < 2000 && scope_allows(&req.scope_rules, &value) && !out.hosts.contains(&value) {
+                    out.hosts.push(value);
+                }
+            }
+            "ip_address" => {
+                if out.ips.len() < 1000 && scope_allows(&req.scope_rules, &value) && !out.ips.contains(&value) {
+                    out.ips.push(value);
+                }
+            }
+            "web_application" | "url" | "api_endpoint" => {
+                if out.urls.len() < 1000 && scope_allows(&req.scope_rules, &value) && !out.urls.contains(&value) {
+                    out.urls.push(value.clone());
+                    if let Ok(parsed) = url::Url::parse(&value) {
+                        if let Some(h) = parsed.host_str() {
+                            let hl = h.to_ascii_lowercase();
+                            if !out.hosts.contains(&hl) && out.hosts.len() < 2000 {
+                                out.hosts.push(hl);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn thread_port_observation(
+    o: &crate::engines::NormalizedObservation,
+    hosts: &mut Vec<String>,
+    ips: &mut Vec<String>,
+    urls: &mut Vec<String>,
+) {
+    match o.asset_type.as_str() {
+        "hostname" | "domain" => {
+            if !hosts.contains(&o.canonical_value) {
+                hosts.push(o.canonical_value.clone());
+            }
+        }
+        "ip_address" => {
+            if !ips.contains(&o.canonical_value) {
+                ips.push(o.canonical_value.clone());
+            }
+        }
+        "service" => {
+            // host:port/proto -> derive http(s) URL hint for later stages
+            // only for conventional web ports; raw services stay services.
+            if let Some((host, rest)) = o.canonical_value.split_once(':') {
+                if let Some((port, _proto)) = rest.split_once('/') {
+                    let scheme = match port {
+                        "443" | "8443" => Some("https"),
+                        "80" | "8080" => Some("http"),
+                        _ => None,
+                    };
+                    if let Some(scheme) = scheme {
+                        let url = format!("{scheme}://{host}:{port}");
+                        if !urls.contains(&url) {
+                            urls.push(url);
+                        }
+                    }
+                }
+            }
+            let _ = hosts;
+        }
+        _ => {}
     }
 }
 

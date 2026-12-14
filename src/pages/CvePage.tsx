@@ -90,7 +90,7 @@ export function CvePage() {
 
   const techReq = useAsync(
     async () => {
-      if (!profileId || !effectiveProjectId) return null;
+      if (!profileId || !app.selectionReady || !effectiveProjectId) return null;
       return api.listTechnologies(profileId, effectiveProjectId);
     },
     [profileId, effectiveProjectId],
@@ -111,7 +111,7 @@ export function CvePage() {
   );
   const findingsReq = useAsync(
     async () => {
-      if (!profileId || !effectiveProjectId) return null;
+      if (!profileId || !app.selectionReady || !effectiveProjectId) return null;
       return api.listFindings(profileId, {
         projectId: effectiveProjectId,
         severity: severity === "__all__" ? null : severity,
@@ -122,11 +122,11 @@ export function CvePage() {
         offset: page * pageSize,
       });
     },
-    [profileId, effectiveProjectId, severity, statusParam, debounced, page, pageSize],
+    [profileId, effectiveProjectId, app.selectionReady, severity, statusParam, debounced, page, pageSize],
   );
   const facetsReq = useAsync(
     async () => {
-      if (!profileId || !effectiveProjectId) return null;
+      if (!profileId || !app.selectionReady || !effectiveProjectId) return null;
       return api.getFindingFacets(profileId, {
         projectId: effectiveProjectId,
         severity: severity === "__all__" ? null : severity,
@@ -135,7 +135,7 @@ export function CvePage() {
         query: debounced,
       });
     },
-    [profileId, effectiveProjectId, severity, statusParam, debounced],
+    [profileId, effectiveProjectId, app.selectionReady, severity, statusParam, debounced],
   );
 
   const technologies = useMemo(
@@ -159,10 +159,10 @@ export function CvePage() {
   }, false);
 
   const cveFindings: Finding[] = useMemo(
-    () => findingsReq.data?.[0] ?? [],
-    [findingsReq.data],
+    () => (app.selectionReady ? (findingsReq.data?.[0] ?? []) : []),
+    [findingsReq.data, app.selectionReady],
   );
-  const total = findingsReq.data?.[1] ?? 0;
+  const total = app.selectionReady ? (findingsReq.data?.[1] ?? 0) : 0;
   const facets = facetsReq.data;
   const pageCount = Math.max(1, Math.ceil(total / pageSize));
 

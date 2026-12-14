@@ -49,6 +49,10 @@ interface AppState {
   activeProject: Project | null;
   /** Active projects within the current workspace scope (single source). */
   scopedActiveProjects: Project[];
+  /** False until workspaces/projects for the active profile have loaded
+   * and selection reconciled. Project-scoped pages must not query with
+   * projectId=null (profile-wide) before this is true. */
+  selectionReady: boolean;
   /** Unacknowledged notifications for the active profile (sidebar badge). */
   unreadNotifications: number;
   refreshNotificationCount: () => Promise<void>;
@@ -110,6 +114,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [error, setError] = useState<string | null>(null);
   const [unreadNotifications, setUnreadNotifications] = useState(0);
   const [activeProjectId, setActiveProjectIdState] = useState<string>("");
+  const [selectionReady, setSelectionReady] = useState(false);
 
   const clearError = useCallback(() => setError(null), []);
 
@@ -267,17 +272,27 @@ export function AppProvider({ children }: { children: ReactNode }) {
     ]);
     setWorkspaces(ws);
     setProjects(proj);
-  }, [activeProfileId]);
+    const next = reconcileSelection(ws, proj, {
+      workspaceId: activeWorkspaceId,
+      projectId: activeProjectId,
+    });
+    setActiveWorkspaceIdState(next.workspaceId);
+    setActiveProjectIdState(next.projectId);
+    writeSelection(activeProfileId, next);
+    setSelectionReady(true);
+  }, [activeProfileId, activeWorkspaceId, activeProjectId]);
 
   useEffect(() => {
     if (!activeProfileId || locked) {
       setWorkspaces([]);
       setProjects([]);
+      setSelectionReady(false);
       return;
     }
     // Clear immediately on profile change so no foreign rows flash/render.
     setWorkspaces([]);
     setProjects([]);
+    setSelectionReady(false);
     let cancelled = false;
     (async () => {
       try {
@@ -293,6 +308,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         setActiveWorkspaceIdState(next.workspaceId);
         setActiveProjectIdState(next.projectId);
         writeSelection(activeProfileId, next);
+        if (!cancelled) setSelectionReady(true);
       } catch (err) {
         if (!cancelled) setError(toApiError(err).message);
       }
@@ -308,6 +324,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     // Clear foreign data synchronously before the new profile loads.
     setWorkspaces([]);
     setProjects([]);
+    setSelectionReady(false);
     setActiveProfileId(profileId);
     const sel = readSelection(profileId);
     setActiveWorkspaceIdState(sel.workspaceId);
@@ -336,6 +353,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         const settings = await api.getSettings();
         setWorkspaces([]);
         setProjects([]);
+        setSelectionReady(false);
         setActiveProfileId(settings.activeProfileId);
         const sel = readSelection(settings.activeProfileId);
         setActiveWorkspaceIdState(sel.workspaceId);
@@ -391,6 +409,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       setActiveProjectId,
       activeProject,
       scopedActiveProjects,
+      selectionReady,
       unreadNotifications,
       refreshNotificationCount,
       locked,
@@ -423,6 +442,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       setActiveProjectId,
       activeProject,
       scopedActiveProjects,
+      selectionReady,
       unreadNotifications,
       refreshNotificationCount,
       locked,
