@@ -47,12 +47,11 @@ export function MonitoringPage() {
     () => app.projects.filter((p) => p.status === "active"),
     [app.projects],
   );
-  const [projectId, setProjectId] = useState("");
   const [createOpen, setCreateOpen] = useState(false);
   const [pendingDelete, setPendingDelete] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
-  const effectiveProjectId = projectId || activeProjects[0]?.id || "";
+  const effectiveProjectId = app.activeProject?.id ?? "";
 
   const rulesReq = useAsync(
     async () => {
@@ -151,7 +150,7 @@ export function MonitoringPage() {
         description="Scheduled re-assessment with change detection. Every scheduled run re-snapshots the project's current scope — if scope shrinks, monitoring fails closed too."
         actions={
           <div className="flex flex-wrap items-center gap-2">
-            <ProjectPicker projects={activeProjects} value={effectiveProjectId} onChange={setProjectId} />
+            <ProjectPicker projects={activeProjects} value={effectiveProjectId} onChange={(id) => app.setActiveProjectId(id)} />
             <Button size="sm" onClick={() => setCreateOpen(true)} disabled={!effectiveProjectId}>
               <Plus className="h-4 w-4" /> New rule
             </Button>
@@ -172,8 +171,8 @@ export function MonitoringPage() {
       ) : rulesReq.error ? (
         <ErrorState error={rulesReq.error} onRetry={() => void refreshAll()} />
       ) : (
-        <div className="grid gap-5 lg:grid-cols-[1fr_360px]">
-          <div className="space-y-5">
+        <div className="grid gap-4 lg:grid-cols-[1fr_360px]">
+          <div className="space-y-4">
             <section aria-label="Monitoring rules">
               <h2 className="mb-2 text-base font-semibold">Rules</h2>
               {rulesReq.loading && !rulesReq.data ? (
@@ -191,7 +190,7 @@ export function MonitoringPage() {
               ) : (
                 <div className="space-y-2.5">
                   {rules.map((rule) => (
-                    <div key={rule.id} className="flex flex-wrap items-center gap-3 rounded-lg border bg-card px-4 py-3">
+                    <div key={rule.id} className="flex flex-wrap items-center gap-3 panel px-4 py-3">
                       <div className="min-w-0 flex-1">
                         <p className="flex flex-wrap items-center gap-2 font-medium">
                           {rule.name}
@@ -253,7 +252,7 @@ export function MonitoringPage() {
               ) : (
                 <ol className="space-y-2">
                   {events.map((ev) => (
-                    <li key={ev.id} className="flex flex-wrap items-start gap-2 rounded-md border bg-card px-3 py-2.5 text-sm">
+                    <li key={ev.id} className="flex flex-wrap items-start gap-2 panel px-3 py-2.5 text-sm">
                       <Badge variant={ev.acknowledged ? "secondary" : "warning"}>
                         {ev.eventType.replace(/_/g, " ")}
                       </Badge>
@@ -289,7 +288,7 @@ export function MonitoringPage() {
             ) : (
               <ul className="space-y-2">
                 {notifications.map((n) => (
-                  <li key={n.id} className="rounded-md border bg-card px-3 py-2.5 text-sm">
+                  <li key={n.id} className="panel px-3 py-2.5 text-sm">
                     <p className="font-medium leading-tight">{n.title}</p>
                     {n.body ? <p className="mt-0.5 text-xs text-muted-foreground">{n.body}</p> : null}
                     <div className="mt-1.5 flex items-center justify-between">
@@ -506,7 +505,7 @@ function SchedulerCard({ profileId }: { profileId?: string }) {
   };
 
   return (
-    <div className="mb-5 rounded-md border bg-card px-4 py-3.5" role="note">
+    <div className="mb-5 panel px-4 py-3.5" role="note">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0">
           <p className="text-sm font-semibold">Background scheduling</p>

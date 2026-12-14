@@ -46,6 +46,21 @@ const KIND_LABEL: Record<SearchKind, string> = {
   scan: "Scans",
 };
 
+const NAV_ITEMS: { label: string; to: string; keywords: string }[] = [
+  { label: "Go to Discovery", to: "/discovery", keywords: "discovery scan run assess" },
+  { label: "Go to Overview", to: "/", keywords: "overview home posture" },
+  { label: "Go to Projects", to: "/projects", keywords: "projects workspaces scope" },
+  { label: "Go to Assets", to: "/assets", keywords: "assets inventory hosts" },
+  { label: "Go to Web Security", to: "/web-security", keywords: "web security headers tls checks" },
+  { label: "Go to Vulnerabilities", to: "/vulnerabilities", keywords: "vulnerabilities findings triage" },
+  { label: "Go to CVE Intelligence", to: "/cve-intelligence", keywords: "cve intelligence osv nvd" },
+  { label: "Go to Code Security", to: "/code-security", keywords: "code security semgrep gitleaks trivy" },
+  { label: "Go to Monitoring", to: "/monitoring", keywords: "monitoring schedule notifications" },
+  { label: "Go to Reports", to: "/reports", keywords: "reports export pdf markdown" },
+  { label: "Go to Tool Manager", to: "/tools", keywords: "tools install engines" },
+  { label: "Go to Settings", to: "/settings", keywords: "settings profile password theme backup" },
+];
+
 const KIND_ORDER: SearchKind[] = [
   "project",
   "finding",
@@ -142,6 +157,20 @@ export function CommandPalette({
     [results, kindFilter],
   );
 
+  // Navigation commands: shown with an empty query, or when the query
+  // starts with "go " (or merely matches a page label/keyword when idle).
+  const navMatches = useMemo(() => {
+    const q = debounced.trim().toLowerCase();
+    if (!q) return NAV_ITEMS;
+    const needle = q.replace(/^go\s+/, "").trim();
+    if (!needle) return NAV_ITEMS;
+    return NAV_ITEMS.filter(
+      (n) =>
+        n.label.toLowerCase().includes(needle) ||
+        n.keywords.includes(needle),
+    );
+  }, [debounced]);
+
   const grouped = useMemo(
     () =>
       KIND_ORDER.map((kind) => ({
@@ -191,6 +220,13 @@ export function CommandPalette({
   };
 
   const onKeyDown = (e: React.KeyboardEvent) => {
+    // Empty-query Enter opens the first nav item.
+    if (!query.trim() && e.key === "Enter" && navMatches[highlight]) {
+      e.preventDefault();
+      onOpenChange(false);
+      navigate(navMatches[highlight].to);
+      return;
+    }
     if (visible.length === 0) return;
     if (e.key === "ArrowDown") {
       e.preventDefault();
@@ -270,12 +306,29 @@ export function CommandPalette({
               Create a profile first — search only covers the active profile.
             </p>
           ) : !query.trim() ? (
-            <div className="px-3 py-6 text-center">
-              <Globe className="mx-auto mb-2 h-6 w-6 text-muted-foreground" aria-hidden />
-              <p className="text-sm font-medium">Search this profile</p>
-              <p className="mt-1 text-xs text-muted-foreground">
-                Full-text across findings, assets, scans, projects, workspaces,
-                and scope rules. Multiple words match anywhere; use ↑↓ and ↵.
+            <div className="px-1 py-1">
+              <p className="px-2 py-1 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
+                Go to
+              </p>
+              {navMatches.map((n, i) => (
+                <button
+                  key={n.to}
+                  type="button"
+                  role="option"
+                  aria-selected={i === highlight}
+                  onClick={() => { onOpenChange(false); navigate(n.to); }}
+                  onMouseEnter={() => setHighlight(i)}
+                  className={cn(
+                    "flex w-full items-center gap-2.5 rounded-md px-2 py-1.5 text-left text-sm",
+                    i === highlight && "bg-accent",
+                  )}
+                >
+                  <Globe className="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden />
+                  <span className="flex-1 truncate">{n.label.replace(/^Go to /, "")}</span>
+                </button>
+              ))}
+              <p className="px-2 pt-2 text-center text-xs text-muted-foreground">
+                Type to full-text search findings, assets, scans, and more.
               </p>
             </div>
           ) : error ? (

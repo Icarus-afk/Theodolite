@@ -285,6 +285,7 @@ export interface Asset {
   canonicalValue: string;
   displayName: string | null;
   status: string;
+  findingCount: number;
   firstSeenAt: string;
   lastSeenAt: string;
   discoverySource: string | null;
@@ -382,6 +383,25 @@ export interface FindingStatusHistoryEntry {
   changedBy: string | null;
   note: string | null;
   createdAt: string;
+}
+
+export interface FacetCount {
+  key: string;
+  count: number;
+}
+
+export interface FindingFacets {
+  total: number;
+  bySeverity: SeverityCounts;
+  byStatus: FindingStatusCounts;
+  byCategory: FacetCount[];
+}
+
+export interface AssetFacets {
+  total: number;
+  byType: FacetCount[];
+  byStatus: FacetCount[];
+  withFindings: number;
 }
 
 export interface FindingDetail {
@@ -504,6 +524,8 @@ export interface Technology {
   package: string | null;
   confidence: number;
   evidence: string[];
+  assetCount: number;
+  findingCount: number;
 }
 
 export interface CveLookupResult {

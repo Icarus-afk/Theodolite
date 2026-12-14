@@ -9,7 +9,9 @@ use serde_json::{json, Value};
 use sqlx::{Row, SqlitePool};
 
 use crate::error::{AppError, AppResult};
-use crate::models::{Asset, AssetDetail, AssetObservation, AssetRelationship};
+use crate::models::{
+    Asset, AssetDetail, AssetFacets, AssetObservation, AssetRelationship, FacetCount,
+};
 use crate::scope::normalize_host;
 use crate::services::{audit, get_project, new_id, now_iso};
 
@@ -36,6 +38,7 @@ fn asset_from_row(r: &sqlx::sqlite::SqliteRow) -> Asset {
         first_seen_at: r.try_get("first_seen_at").unwrap_or_default(),
         last_seen_at: r.try_get("last_seen_at").unwrap_or_default(),
         discovery_source: r.try_get("discovery_source").ok().flatten(),
+        finding_count: r.try_get("finding_count").unwrap_or(0),
         metadata: serde_json::from_str(&meta_raw).unwrap_or_else(|_| json!({})),
         created_at: r.try_get("created_at").unwrap_or_default(),
         updated_at: r.try_get("updated_at").unwrap_or_default(),
@@ -254,8 +257,53 @@ pub async fn get_asset(pool: &SqlitePool, profile_id: &str, asset_id: &str) -> A
     Ok(asset_from_row(&row))
 }
 
+/// Facet counts for the assets list (by type/status + with-findings).
+pub async fn asset_facets(
+    pool: &SqlitePool,
+    profile_id: &str,
+    project_id: &str,
+) -> AppResult<AssetFacets> {
+    get_project(pool, profile_id, project_id).await?;
+    let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM assets WHERE project_id = ?")
+        .bind(project_id)
+        .fetch_one(pool)
+        .await?;
+    let by_type_rows = sqlx::query(
+        "SELECT asset_type AS k, COUNT(*) AS c FROM assets WHERE project_id = ? GROUP BY asset_type ORDER BY c DESC",
+    )
+    .bind(project_id)
+    .fetch_all(pool)
+    .await?;
+    let by_status_rows = sqlx::query(
+        "SELECT status AS k, COUNT(*) AS c FROM assets WHERE project_id = ? GROUP BY status ORDER BY c DESC",
+    )
+    .bind(project_id)
+    .fetch_all(pool)
+    .await?;
+    let with_findings: i64 = sqlx::query_scalar(
+        "SELECT COUNT(DISTINCT a.id) FROM assets a JOIN findings f ON f.asset_id = a.id WHERE a.project_id = ?",
+    )
+    .bind(project_id)
+    .fetch_one(pool)
+    .await?;
+    let to_facets = |rows: &[sqlx::sqlite::SqliteRow]| -> Vec<FacetCount> {
+        rows.iter()
+            .map(|r| FacetCount {
+                key: r.try_get("k").unwrap_or_default(),
+                count: r.try_get("c").unwrap_or(0),
+            })
+            .collect()
+    };
+    Ok(AssetFacets {
+        total,
+        by_type: to_facets(&by_type_rows),
+        by_status: to_facets(&by_status_rows),
+        with_findings,
+    })
+}
+
 #[allow(clippy::too_many_arguments)] // filter surface is the API contract
-pub async fn list_assets(
+pub async fn list_assets_with_options(
     pool: &SqlitePool,
     profile_id: &str,
     project_id: &str,
@@ -264,9 +312,14 @@ pub async fn list_assets(
     query: &str,
     limit: i64,
     offset: i64,
+    sort: &str,
+    with_findings_only: bool,
 ) -> AppResult<(Vec<Asset>, i64)> {
     get_project(pool, profile_id, project_id).await?;
     let mut where_clause = String::from("WHERE a.project_id = ?");
+    if with_findings_only {
+        where_clause.push_str(" AND EXISTS (SELECT 1 FROM findings fx WHERE fx.asset_id = a.id)");
+    }
     if asset_type.is_some() {
         where_clause.push_str(" AND a.asset_type = ?");
     }
@@ -306,12 +359,24 @@ pub async fn list_assets(
     }
     let total = cq.fetch_one(pool).await?;
 
-    let order = if use_fts {
-        "(SELECT bm25(assets_fts) FROM assets_fts WHERE assets_fts.rowid = a.rowid) ASC, a.last_seen_at DESC, a.canonical_value ASC"
-    } else {
-        "a.last_seen_at DESC, a.canonical_value ASC"
+    let sort_order = match sort {
+        "first_seen" => "a.first_seen_at ASC, a.canonical_value ASC",
+        "name" => "a.canonical_value ASC",
+        "findings" => {
+            "(SELECT COUNT(*) FROM findings fx WHERE fx.asset_id = a.id) DESC, a.last_seen_at DESC"
+        }
+        _ => "a.last_seen_at DESC, a.canonical_value ASC",
     };
-    let sql = format!("SELECT a.* FROM assets a {where_clause} ORDER BY {order} LIMIT ? OFFSET ?");
+    let order = if use_fts {
+        format!(
+            "(SELECT bm25(assets_fts) FROM assets_fts WHERE assets_fts.rowid = a.rowid) ASC, {sort_order}"
+        )
+    } else {
+        sort_order.to_string()
+    };
+    let sql = format!(
+        "SELECT a.*, (SELECT COUNT(*) FROM findings fx WHERE fx.asset_id = a.id) AS finding_count FROM assets a {where_clause} ORDER BY {order} LIMIT ? OFFSET ?"
+    );
     let mut query_builder = sqlx::query(sqlx::AssertSqlSafe(sql.clone())).bind(project_id);
     if let Some(t) = asset_type {
         query_builder = query_builder.bind(t);
@@ -330,6 +395,33 @@ pub async fn list_assets(
         .fetch_all(pool)
         .await?;
     Ok((rows.iter().map(asset_from_row).collect(), total))
+}
+
+/// Backward-compatible wrapper (callers without sort options).
+#[allow(clippy::too_many_arguments)]
+pub async fn list_assets(
+    pool: &SqlitePool,
+    profile_id: &str,
+    project_id: &str,
+    asset_type: Option<&str>,
+    status: Option<&str>,
+    query: &str,
+    limit: i64,
+    offset: i64,
+) -> AppResult<(Vec<Asset>, i64)> {
+    list_assets_with_options(
+        pool,
+        profile_id,
+        project_id,
+        asset_type,
+        status,
+        query,
+        limit,
+        offset,
+        "last_seen",
+        false,
+    )
+    .await
 }
 
 pub async fn asset_detail(

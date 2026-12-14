@@ -55,8 +55,7 @@ export function CodeSecurityPage() {
     () => app.projects.filter((p) => p.status === "active"),
     [app.projects],
   );
-  const [projectId, setProjectId] = useState("");
-  const effectiveProjectId = projectId || activeProjects[0]?.id || "";
+  const effectiveProjectId = app.activeProject?.id ?? "";
 
   const [tool, setTool] = useState<string>("gitleaks");
   const [path, setPath] = useState("");
@@ -122,7 +121,7 @@ export function CodeSecurityPage() {
         title="Code Security"
         description="Local-only repository scanning (Semgrep, Gitleaks, Trivy). Source code is never uploaded. The path must match an authorized repository scope rule — deny always wins."
         actions={
-          <ProjectPicker projects={activeProjects} value={effectiveProjectId} onChange={setProjectId} />
+          <ProjectPicker projects={activeProjects} value={effectiveProjectId} onChange={(id) => app.setActiveProjectId(id)} />
         }
       />
 
@@ -135,9 +134,9 @@ export function CodeSecurityPage() {
           description="Add a repository scope rule to a project (Project → Scope → Repository), then scan here."
         />
       ) : (
-        <div className="grid gap-5 lg:grid-cols-[1fr_360px]">
-          <div className="space-y-5">
-            <form onSubmit={(e) => void handleRun(e)} className="rounded-lg border bg-card p-5" aria-label="Run code scan">
+        <div className="grid gap-4 lg:grid-cols-[1fr_360px]">
+          <div className="space-y-4">
+            <form onSubmit={(e) => void handleRun(e)} className="panel p-5" aria-label="Run code scan">
               <h2 className="text-base font-semibold">Run a local scan</h2>
               <div className="mt-4 space-y-4">
                 <div className="grid gap-3 sm:grid-cols-2">
@@ -257,7 +256,7 @@ export function CodeSecurityPage() {
           </div>
 
           <aside className="space-y-4" aria-label="Test credentials">
-            <section className="rounded-lg border bg-card p-4">
+            <section className="panel p-4">
               <div className="flex items-center justify-between gap-2">
                 <h2 className="flex items-center gap-2 text-sm font-semibold">
                   <KeyRound className="h-4 w-4" aria-hidden /> Test credentials
@@ -305,7 +304,7 @@ export function CodeSecurityPage() {
               )}
             </section>
 
-            <section className="rounded-lg border bg-card p-4">
+            <section className="panel p-4">
               <h2 className="text-sm font-semibold">API security</h2>
               <p className="mt-1 text-sm text-muted-foreground">
                 API endpoints discovered via crawling and web checks are inventoried as

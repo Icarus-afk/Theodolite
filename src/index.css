@@ -42,7 +42,7 @@
     --input: 220 16% 89%;
     --ring: 216 100% 40%;
 
-    --radius: 0.1875rem; /* ADG 3px */
+    --radius: 0.5rem; /* 8px */
 
     --severity-critical: 0 66% 40%; /* #AE2E24 */
     --severity-high: 8 79% 45%; /* #C9372C */
@@ -106,6 +106,7 @@
 
   body {
     @apply bg-background text-foreground antialiased;
+    font-variant-numeric: tabular-nums;
     font-family:
       -apple-system,
       BlinkMacSystemFont,
@@ -139,13 +140,35 @@
 }
 
 @layer components {
-  /* Full-width page shell: content stretches edge-to-edge like Jira/Bitbucket.
-     No centered column. Modest padding, dense rhythm. */
+  /* Full-width page shell: content stretches edge-to-edge. */
   .page-shell {
-    @apply w-full px-5 py-4;
+    @apply w-full px-6 py-5;
   }
   .page-shell-narrow {
-    @apply w-full px-5 py-4;
+    @apply mx-auto w-full max-w-5xl px-6 py-5;
+  }
+
+  /* Shared building blocks (one look everywhere) */
+  .panel {
+    @apply rounded-lg border bg-card shadow-sm;
+  }
+  .panel-pad {
+    @apply rounded-lg border bg-card p-4 shadow-sm;
+  }
+  .toolbar {
+    @apply flex flex-wrap items-center gap-2;
+  }
+  .muted-line {
+    @apply text-sm text-muted-foreground;
+  }
+  .section-title {
+    @apply text-[15px] font-semibold tracking-tight text-foreground;
+  }
+  .stat-label {
+    @apply text-[11px] font-medium uppercase tracking-wider text-muted-foreground;
+  }
+  .stat-value {
+    @apply mt-0.5 text-[22px] font-semibold leading-none tracking-tight text-foreground;
   }
 }
 

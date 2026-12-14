@@ -40,8 +40,7 @@ export function ReportsPage() {
     () => app.projects.filter((p) => p.status === "active"),
     [app.projects],
   );
-  const [projectId, setProjectId] = useState("");
-  const effectiveProjectId = projectId || activeProjects[0]?.id || "";
+  const effectiveProjectId = app.activeProject?.id ?? "";
 
   const [generateOpen, setGenerateOpen] = useState(false);
   const [previewReport, setPreviewReport] = useState<Report | null>(null);
@@ -84,7 +83,7 @@ export function ReportsPage() {
         description="Immutable Markdown/HTML snapshots with scope, tool versions, limitations, findings, and evidence. Later changes never rewrite a generated report. Secrets are redacted by default."
         actions={
           <div className="flex flex-wrap items-center gap-2">
-            <ProjectPicker projects={activeProjects} value={effectiveProjectId} onChange={setProjectId} />
+            <ProjectPicker projects={activeProjects} value={effectiveProjectId} onChange={(id) => app.setActiveProjectId(id)} />
             <Button size="sm" onClick={() => setGenerateOpen(true)} disabled={!effectiveProjectId}>
               <FileText className="h-4 w-4" /> Generate report
             </Button>
@@ -116,9 +115,9 @@ export function ReportsPage() {
           }
         />
       ) : (
-        <div className="space-y-2.5">
+        <div className="space-y-2">
           {reports.map((report) => (
-            <div key={report.id} className="flex flex-wrap items-center gap-3 rounded-lg border bg-card px-4 py-3">
+            <div key={report.id} className="flex flex-wrap items-center gap-3 panel px-4 py-3">
               <div className="min-w-0 flex-1">
                 <p className="flex flex-wrap items-center gap-2 font-medium">
                   <span className="truncate">{report.title}</span>

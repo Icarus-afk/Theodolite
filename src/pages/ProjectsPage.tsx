@@ -189,7 +189,7 @@ export function ProjectsPage() {
               description="Try a different search term or status filter."
             />
           ) : (
-            <div className="rounded-lg border bg-card">
+            <div className="panel">
               <Table>
                 <TableHeader>
                   <TableRow>

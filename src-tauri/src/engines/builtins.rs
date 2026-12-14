@@ -369,13 +369,19 @@ fn tls_findings(tls: &TlsInfo) -> Vec<NormalizedFinding> {
         |content: String| vec![json!({ "evidence_type": "tls_certificate", "content": content })];
 
     if !tls.present {
-        // Only flag when a TCP/TLS error exists on a port we expected TLS on.
-        // The caller decides which ports get TLS inspection; an absent cert
-        // on 443 is a real signal, on other ports just an observation.
-        if tls.port == 443 || tls.port == 8443 {
+        // Connection failures (refused/timeout/DNS) are NOT findings: dead
+        // hosts must not mint a medium finding each. Only flag real TLS
+        // errors (handshake failure, invalid chain) on expected-TLS ports,
+        // and only at informational severity — the host is likely just down.
+        let err = tls.error.clone().unwrap_or_default().to_ascii_lowercase();
+        let is_tls_error = err.contains("handshake")
+            || err.contains("certificate")
+            || err.contains("invalid")
+            || err.contains("alert");
+        if is_tls_error && (tls.port == 443 || tls.port == 8443) {
             out.push(finding(
                 "TLS handshake failed or no certificate presented",
-                "medium",
+                "informational",
                 "medium",
                 "tls",
                 &format!(
@@ -1021,6 +1027,102 @@ fn cookie_findings(
         ));
     }
     out
+}
+
+// ------------------------------------------------------------------ TCP port probe (nmap fallback)
+
+/// Built-in TCP-connect prober used when nmap is unavailable or fails.
+/// input: { "targets": [...], "ports": 100 (top-N count) or [80,443,...] }
+/// Emits one host observation per target that resolved, plus one service
+/// observation per open port. Closed/filtered ports produce no rows —
+/// silence means "closed", never fabricated opens.
+pub async fn run_port_probe(input: &Value) -> EngineRunOutput {
+    let targets = crate::engines::get_str_array(input, "targets");
+    let ports: Vec<u16> = match input.get("ports") {
+        Some(Value::Number(n)) => {
+            let top = n.as_u64().unwrap_or(100).clamp(1, 1000) as usize;
+            crate::netprobe::top_ports(top)
+        }
+        Some(Value::Array(a)) => a
+            .iter()
+            .filter_map(|v| v.as_u64())
+            .map(|p| p.clamp(1, 65535) as u16)
+            .collect(),
+        _ => crate::netprobe::top_ports(100),
+    };
+    let concurrency = crate::engines::get_u64(input, "concurrency", 20).clamp(1, 64) as usize;
+    let mut observations = Vec::new();
+    let mut checked = 0usize;
+
+    for target in &targets {
+        let host = target.trim();
+        if host.is_empty() || host.contains('/') {
+            continue;
+        }
+        // Resolve once; unresolvable hosts are noted, not probed blindly.
+        let addrs: Vec<std::net::SocketAddr> = match tokio::net::lookup_host((host, 443)).await {
+            Ok(iter) => iter.collect(),
+            Err(_) => continue,
+        };
+        let Some(first) = addrs.first().copied() else {
+            continue;
+        };
+        let ip = first.ip();
+        observations.push(obs(
+            "hostname",
+            host,
+            "builtin:ports",
+            json!({ "addresses": [ip.to_string()] }),
+            "active",
+        ));
+        checked += 1;
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(concurrency));
+        let mut set = tokio::task::JoinSet::new();
+        for port in &ports {
+            let Ok(permit) = sem.clone().acquire_owned().await else {
+                break;
+            };
+            let (h, p) = (host.to_string(), *port);
+            set.spawn(async move {
+                let _permit = permit;
+                let addr = std::net::SocketAddr::new(ip, p);
+                let open = tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    tokio::net::TcpStream::connect(addr),
+                )
+                .await
+                .map(|r| r.is_ok())
+                .unwrap_or(false);
+                (h, p, open)
+            });
+        }
+        while let Some(done) = set.join_next().await {
+            if let Ok((h, p, true)) = done {
+                observations.push(NormalizedObservation {
+                    asset_type: "service".to_string(),
+                    canonical_value: format!("{h}:{p}/tcp"),
+                    display_name: None,
+                    status: "active".to_string(),
+                    source: "builtin:ports".to_string(),
+                    metadata: json!({ "port": p, "protocol": "tcp", "state": "open" }),
+                    relationship: Some(("runs_on".into(), "hostname".into(), h.clone())),
+                });
+            }
+        }
+    }
+    let mut notes = Vec::new();
+    if checked == 0 && !targets.is_empty() {
+        notes.push(format!(
+            "built-in port probe could not resolve any of {} target(s)",
+            targets.len()
+        ));
+    }
+    EngineRunOutput {
+        observations,
+        findings: Vec::new(),
+        record: None,
+        notes,
+    }
 }
 
 // ------------------------------------------------------------------ Crawler

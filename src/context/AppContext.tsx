@@ -35,6 +35,12 @@ interface AppState {
   /** Workspace switcher selection ("__all__" = all workspaces). Persisted locally. */
   activeWorkspaceId: string;
   setActiveWorkspaceId: (id: string) => void;
+  /** Globally active project for project-scoped pages (persisted locally).
+   * Empty string means "no explicit choice" (pages fall back to first). */
+  activeProjectId: string;
+  setActiveProjectId: (id: string) => void;
+  /** Resolved active project (explicit choice if valid, else first active). */
+  activeProject: Project | null;
   /** Unacknowledged notifications for the active profile (sidebar badge). */
   unreadNotifications: number;
   refreshNotificationCount: () => Promise<void>;
@@ -75,6 +81,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
   });
   const [error, setError] = useState<string | null>(null);
   const [unreadNotifications, setUnreadNotifications] = useState(0);
+  const [activeProjectId, setActiveProjectIdState] = useState<string>(() => {
+    try {
+      return localStorage.getItem(PROJECT_KEY) ?? "";
+    } catch {
+      return "";
+    }
+  });
 
   const clearError = useCallback(() => setError(null), []);
 
@@ -175,6 +188,22 @@ export function AppProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
+  const setActiveProjectId = useCallback((id: string) => {
+    setActiveProjectIdState(id);
+    try {
+      if (id) localStorage.setItem(PROJECT_KEY, id);
+      else localStorage.removeItem(PROJECT_KEY);
+    } catch {
+      /* storage unavailable */
+    }
+  }, []);
+
+  const activeProject = useMemo(() => {
+    const chosen = projects.find((p) => p.id === activeProjectId && p.status === "active");
+    if (chosen) return chosen;
+    return projects.find((p) => p.status === "active") ?? null;
+  }, [projects, activeProjectId]);
+
   const lockNow = useCallback(async () => {
     if (!activeProfileId) return;
     await api.lockProfile(activeProfileId);
@@ -237,6 +266,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       /* ignore */
     }
     setActiveWorkspaceIdState("__all__");
+    setActiveProjectIdState("");
   }, []);
 
   const createProfile = useCallback(
@@ -307,6 +337,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
       switchProfile,
       activeWorkspaceId,
       setActiveWorkspaceId,
+      activeProjectId,
+      setActiveProjectId,
+      activeProject,
       unreadNotifications,
       refreshNotificationCount,
       locked,
@@ -335,6 +368,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
       switchProfile,
       activeWorkspaceId,
       setActiveWorkspaceId,
+      activeProjectId,
+      setActiveProjectId,
+      activeProject,
       unreadNotifications,
       refreshNotificationCount,
       locked,

@@ -20,6 +20,9 @@ use crate::error::{AppError, AppResult};
 use crate::redact;
 
 pub const MAX_STDOUT_BYTES: usize = 8 * 1024 * 1024;
+/// Lines streamed from a child process are capped here so a runaway tool
+/// (e.g. a crawler with no page budget) cannot flood the log tail/DB.
+pub const MAX_STDOUT_LINES: usize = 5000;
 pub const MAX_STDERR_BYTES: usize = 1024 * 1024;
 pub const SUMMARY_CHARS: usize = 4000;
 

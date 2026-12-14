@@ -322,6 +322,7 @@ async fn run_scan_inner(
             continue;
         }
         scans_svc::set_stage_status(pool, &req.scan_id, stage, "running", None, None).await?;
+        let stage_started = Some(std::time::Instant::now());
         {
             let m = format!("▶ {stage} started");
             append_log_and_emit(pool, req, stage, "info", &m).await;
@@ -354,10 +355,12 @@ async fn run_scan_inner(
                 } else {
                     "completed"
                 };
+                let duration_secs = stage_started.map(|t| t.elapsed().as_secs()).unwrap_or(0);
                 let details = json!({
                     "observations": o.observations,
                     "findings": o.findings,
                     "newFindings": o.new_findings,
+                    "durationSecs": duration_secs,
                     "notes": o.notes,
                 });
                 scans_svc::set_stage_status(
@@ -379,8 +382,10 @@ async fn run_scan_inner(
                         "success"
                     };
                     let m = format!(
-                        "✔ {stage} {status} — {} observation(s), {} finding(s)",
-                        o.observations, o.findings
+                        "✔ {stage} {status} — {} observation(s), {} finding(s) in {}s",
+                        o.observations,
+                        o.findings,
+                        stage_started.map(|t| t.elapsed().as_secs()).unwrap_or(0)
                     );
                     append_log_and_emit(pool, req, stage, lvl, &m).await;
                 }
@@ -780,10 +785,11 @@ async fn run_stage(
             })
         }
         "port_scan" => {
-            // Targets: in-scope IPs + hostnames. Nmap resolves names itself;
-            // we only pass scope-filtered inventory hosts.
+            // Targets: resolved IPs first (no DNS cost, no dead-host
+            // timeouts), then hostnames as fallback. Batched at 50 so one
+            // dead host cannot sink the whole stage via tool timeout.
             let mut targets: Vec<String> = Vec::new();
-            for h in inventory_hosts.iter().chain(inventory_ips.iter()) {
+            for h in inventory_ips.iter().chain(inventory_hosts.iter()) {
                 if scope_allows(rules, h) && !targets.contains(h) {
                     targets.push(h.clone());
                 }
@@ -804,35 +810,76 @@ async fn run_stage(
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
-            let mut input = json!({ "targets": targets });
-            if !ports.is_empty() {
-                input["ports"] = Value::String(ports);
-            }
-            match run_external_adapter(pool, req, "nmap", input, ctx_timeout, cancel).await {
-                Ok(out) => {
-                    let mut observations = 0usize;
-                    for o in &out.observations {
-                        persist_observation(pool, req, o).await?;
-                        observations += 1;
-                    }
-                    Ok(StageOutcome {
-                        observations,
-                        findings: 0,
-                        new_findings: 0,
-                        finding_ids: Vec::new(),
-                        notes: out.notes,
-                        failed: None,
-                    })
+            let top_ports = cfg_u64(&req.profile_config, "port_top", 100).clamp(10, 1000);
+            let batch_size = cfg_u64(&req.profile_config, "port_batch", 50).clamp(1, 200) as usize;
+            let mut observations = 0usize;
+            let mut notes: Vec<String> = Vec::new();
+            let mut any_ok = false;
+            let mut last_err: Option<String> = None;
+            for batch in targets.chunks(batch_size) {
+                if *cancel.borrow() {
+                    break;
                 }
-                Err(e) => Ok(StageOutcome {
-                    observations: 0,
+                let mut input = json!({ "targets": batch, "top_ports": top_ports });
+                if !ports.is_empty() {
+                    input["ports"] = Value::String(ports.clone());
+                }
+                match run_external_adapter(pool, req, "nmap", input, ctx_timeout, cancel).await {
+                    Ok(out) => {
+                        any_ok = true;
+                        for o in &out.observations {
+                            persist_observation(pool, req, o).await?;
+                            observations += 1;
+                        }
+                        notes.extend(out.notes);
+                    }
+                    Err(e) => {
+                        last_err = Some(e.to_string());
+                    }
+                }
+            }
+            if !any_ok {
+                // Fall back to the built-in TCP connect prober so the stage
+                // still yields per-host observations instead of a silent 0.
+                notes.push(format!(
+                    "nmap unavailable ({}); used built-in TCP connect scan",
+                    last_err.as_deref().unwrap_or("not detected")
+                ));
+                let out = builtins::run_port_probe(&json!({
+                    "targets": targets,
+                    "ports": top_ports,
+                    "concurrency": profile_concurrency,
+                }))
+                .await;
+                for o in &out.observations {
+                    persist_observation(pool, req, o).await?;
+                    observations += 1;
+                }
+                notes.extend(out.notes);
+                return Ok(StageOutcome {
+                    observations,
                     findings: 0,
                     new_findings: 0,
                     finding_ids: Vec::new(),
-                    notes: Vec::new(),
-                    failed: Some(format!("nmap stage unavailable: {e}")),
-                }),
+                    notes,
+                    failed: None,
+                });
             }
+            // Honest per-batch coverage note when nmap reported nothing.
+            if observations == 0 {
+                notes.push(format!(
+                    "port scan covered {} target(s) (top {top_ports} ports, batches of {batch_size}); no open ports reported",
+                    targets.len()
+                ));
+            }
+            Ok(StageOutcome {
+                observations,
+                findings: 0,
+                new_findings: 0,
+                finding_ids: Vec::new(),
+                notes,
+                failed: None,
+            })
         }
         "crawl" => {
             let seeds: Vec<String> = inventory_urls
@@ -851,11 +898,20 @@ async fn run_stage(
                 });
             }
             // Prefer katana when present; else built-in bounded crawler.
+            // Hard caps: hundreds of seeds x depth 2 without a page budget
+            // previously produced 100k+ junk URL observations.
+            let crawl_max_pages =
+                cfg_u64(&req.profile_config, "crawl_max_pages", 300).clamp(10, 2000);
+            let crawl_depth = cfg_u64(&req.profile_config, "crawl_max_depth", 2).clamp(1, 3);
+            let capped_seeds: Vec<String> = seeds.iter().take(50).cloned().collect();
+            if capped_seeds.len() < seeds.len() {
+                // note appended via outcome notes below
+            }
             match run_external_adapter(
                 pool,
                 req,
                 "katana",
-                json!({ "urls": seeds.clone(), "depth": 2 }),
+                json!({ "urls": capped_seeds.clone(), "depth": crawl_depth, "max_pages": crawl_max_pages, "timeout_secs": timeout_secs }),
                 ctx_timeout,
                 cancel,
             )
@@ -869,12 +925,20 @@ async fn run_stage(
                             observations += 1;
                         }
                     }
+                    let mut crawl_notes = vec!["crawled with katana".to_string()];
+                    if capped_seeds.len() < seeds.len() {
+                        crawl_notes.push(format!(
+                            "crawl seeds capped at 50 of {} in-scope URLs",
+                            seeds.len()
+                        ));
+                    }
+                    crawl_notes.extend(out.notes.iter().cloned());
                     Ok(StageOutcome {
                         observations,
                         findings: 0,
                         new_findings: 0,
                         finding_ids: Vec::new(),
-                        notes: vec!["crawled with katana".into()],
+                        notes: crawl_notes,
                         failed: None,
                     })
                 }
@@ -930,13 +994,20 @@ async fn run_stage(
                 pool,
                 req,
                 "nuclei",
-                json!({ "urls": urls }),
+                json!({ "urls": urls, "timeout_secs": timeout_secs }),
                 ctx_timeout,
                 cancel,
             )
             .await
             {
                 Ok(out) => {
+                    // Observations = URLs actually checked, so the stage
+                    // distinguishes "ran clean" from "never ran".
+                    let mut observations = 0usize;
+                    for o in &out.observations {
+                        persist_observation(pool, req, o).await?;
+                        observations += 1;
+                    }
                     let mut findings = 0usize;
                     let mut new_findings = 0usize;
                     let mut finding_ids: Vec<String> = Vec::new();
@@ -949,7 +1020,7 @@ async fn run_stage(
                         finding_ids.push(fid);
                     }
                     Ok(StageOutcome {
-                        observations: 0,
+                        observations,
                         findings,
                         new_findings,
                         finding_ids,
@@ -1017,7 +1088,33 @@ async fn persist_observation(
         "{} {} → {}{}",
         o.source, o.asset_type, o.canonical_value, tech_note
     );
-    append_log_and_emit(pool, req, stage_key, "info", &message).await;
+    // Persist every line (history stays complete), but only stream the
+    // first few per stage live: dense stages (DNS on 500+ hosts, crawl)
+    // otherwise flood the tail and trigger a refetch per line.
+    let stream = {
+        static COUNTER: std::sync::Mutex<(String, usize)> =
+            std::sync::Mutex::new((String::new(), 0));
+        let mut guard = COUNTER.lock().unwrap_or_else(|p| p.into_inner());
+        let key = format!("{}:{}", req.scan_id, stage_key);
+        if guard.0 != key {
+            *guard = (key, 0);
+        }
+        guard.1 += 1;
+        guard.1 <= 15
+    };
+    if stream {
+        append_log_and_emit(pool, req, stage_key, "info", &message).await;
+    } else {
+        let _ = scans_svc::append_log(
+            pool,
+            &req.scan_id,
+            &req.project_id,
+            stage_key,
+            "info",
+            &message,
+        )
+        .await;
+    }
     Ok(())
 }
 
@@ -1053,10 +1150,11 @@ async fn persist_finding(
     )
     .await?;
     let message = format!(
-        "finding [{}] {} — {}",
+        "finding [{}] {} — {}{}",
         f.severity,
         f.title,
-        f.location.clone().unwrap_or_else(|| "n/a".into())
+        f.location.clone().unwrap_or_else(|| "n/a".into()),
+        if result.1 { " (new)" } else { " (re-observed)" }
     );
     append_log_and_emit(pool, req, stage_for_source(source), "warn", &message).await;
     Ok(result)

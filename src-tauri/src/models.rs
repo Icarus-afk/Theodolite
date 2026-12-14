@@ -305,6 +305,8 @@ pub struct Asset {
     pub canonical_value: String,
     pub display_name: Option<String>,
     pub status: String,
+    #[serde(default)]
+    pub finding_count: i64,
     pub first_seen_at: String,
     pub last_seen_at: String,
     pub discovery_source: Option<String>,
@@ -442,6 +444,34 @@ pub struct FindingStatusHistoryEntry {
     pub changed_by: Option<String>,
     pub note: Option<String>,
     pub created_at: String,
+}
+
+/// Facet counts for findings lists at scale: computed server-side over
+/// the filtered scope so the UI never has to page through everything.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FindingFacets {
+    pub total: i64,
+    pub by_severity: SeverityCounts,
+    pub by_status: FindingStatusCounts,
+    pub by_category: Vec<FacetCount>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FacetCount {
+    pub key: String,
+    pub count: i64,
+}
+
+/// Facet counts for assets lists (by type/status, with-findings subset).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AssetFacets {
+    pub total: i64,
+    pub by_type: Vec<FacetCount>,
+    pub by_status: Vec<FacetCount>,
+    pub with_findings: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

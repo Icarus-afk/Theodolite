@@ -18,10 +18,11 @@ use crate::error::{ApiError, AppError, AppResult};
 use crate::findings_svc;
 use crate::fingerprint::Technology;
 use crate::models::{
-    Asset, AssetDetail, BackupResult, CredentialEntry, DiagnosticsBundle, EffectiveScope, Evidence,
-    Finding, FindingDetail, LocalProfile, MonitoringEvent, MonitoringRule, Notification, Overview,
-    Project, Report, Scan, ScanProfile, ScanStage, ScopePreview, ScopeRevision, ScopeRuleDto,
-    SearchResultItem, Settings, ToolExecution, ToolInstallation, Workspace,
+    Asset, AssetDetail, AssetFacets, BackupResult, CredentialEntry, DiagnosticsBundle,
+    EffectiveScope, Evidence, Finding, FindingDetail, FindingFacets, LocalProfile, MonitoringEvent,
+    MonitoringRule, Notification, Overview, Project, Report, Scan, ScanProfile, ScanStage,
+    ScopePreview, ScopeRevision, ScopeRuleDto, SearchResultItem, Settings, ToolExecution,
+    ToolInstallation, Workspace,
 };
 use crate::monitoring_svc;
 use crate::orchestrator::{self, ScanRegistry};
@@ -454,10 +455,13 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Syn
         cancel_scan_cmd,
         cancel_all_scans_cmd,
         list_assets_cmd,
+        asset_facets_cmd,
         get_asset_cmd,
         get_asset_detail_cmd,
         set_asset_status_cmd,
         list_findings_cmd,
+        finding_facets_cmd,
+        bulk_set_finding_status_cmd,
         get_finding_cmd,
         get_finding_detail_cmd,
         set_finding_status_cmd,
@@ -492,6 +496,7 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Syn
         lookup_cves_cmd,
         list_technologies_cmd,
         cve_last_checked_cmd,
+        cve_last_status_cmd,
         set_nvd_api_key_cmd,
         set_password_cmd,
         clear_password_cmd,
@@ -689,9 +694,11 @@ pub async fn list_assets_cmd(
     query: Option<String>,
     limit: Option<i64>,
     offset: Option<i64>,
+    sort: Option<String>,
+    with_findings: Option<bool>,
 ) -> CmdResult<(Vec<Asset>, i64)> {
     map_err(
-        crate::assets_svc::list_assets(
+        crate::assets_svc::list_assets_with_options(
             &state.db.pool,
             &profile_id,
             &project_id,
@@ -700,9 +707,20 @@ pub async fn list_assets_cmd(
             query.as_deref().unwrap_or(""),
             limit.unwrap_or(100),
             offset.unwrap_or(0),
+            sort.as_deref().unwrap_or("last_seen"),
+            with_findings.unwrap_or(false),
         )
         .await,
     )
+}
+
+#[tauri::command]
+pub async fn asset_facets_cmd(
+    state: State<'_, AppState>,
+    profile_id: String,
+    project_id: String,
+) -> CmdResult<AssetFacets> {
+    map_err(crate::assets_svc::asset_facets(&state.db.pool, &profile_id, &project_id).await)
 }
 
 #[tauri::command]
@@ -748,17 +766,71 @@ pub async fn list_findings_cmd(
     query: Option<String>,
     limit: Option<i64>,
     offset: Option<i64>,
+    category: Option<String>,
 ) -> CmdResult<(Vec<Finding>, i64)> {
     map_err(
-        findings_svc::list_findings(
+        findings_svc::list_findings_filtered(
             &state.db.pool,
             &profile_id,
             project_id.as_deref(),
             severity.as_deref(),
             status.as_deref(),
+            category.as_deref(),
             query.as_deref().unwrap_or(""),
             limit.unwrap_or(100),
             offset.unwrap_or(0),
+        )
+        .await,
+    )
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn finding_facets_cmd(
+    state: State<'_, AppState>,
+    profile_id: String,
+    project_id: Option<String>,
+    severity: Option<String>,
+    status: Option<String>,
+    query: Option<String>,
+    category: Option<String>,
+) -> CmdResult<FindingFacets> {
+    map_err(
+        findings_svc::finding_facets_filtered(
+            &state.db.pool,
+            &profile_id,
+            project_id.as_deref(),
+            severity.as_deref(),
+            status.as_deref(),
+            category.as_deref(),
+            query.as_deref().unwrap_or(""),
+        )
+        .await,
+    )
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BulkSetFindingStatusInput {
+    pub profile_id: String,
+    pub finding_ids: Vec<String>,
+    pub status: String,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+#[tauri::command]
+pub async fn bulk_set_finding_status_cmd(
+    state: State<'_, AppState>,
+    input: BulkSetFindingStatusInput,
+) -> CmdResult<usize> {
+    map_err(
+        findings_svc::bulk_set_finding_status(
+            &state.db.pool,
+            &input.profile_id,
+            &input.finding_ids,
+            &input.status,
+            input.note.as_deref(),
         )
         .await,
     )
@@ -1448,6 +1520,23 @@ pub async fn cve_last_checked_cmd(
         .await
         .map_err(|e| e.to_api_error())?;
     Ok(cve_svc::last_checked_at(&state.db.pool, &project_id).await)
+}
+
+#[tauri::command]
+pub async fn cve_last_status_cmd(
+    state: State<'_, AppState>,
+    profile_id: String,
+    project_id: String,
+) -> CmdResult<serde_json::Value> {
+    crate::services::get_project(&state.db.pool, &profile_id, &project_id)
+        .await
+        .map_err(|e| e.to_api_error())?;
+    Ok(
+        match cve_svc::last_lookup_status(&state.db.pool, &project_id).await {
+            Some((osv, nvd)) => serde_json::json!({ "osvAvailable": osv, "nvdAvailable": nvd }),
+            None => serde_json::json!({ "osvAvailable": false, "nvdAvailable": false }),
+        },
+    )
 }
 
 #[derive(Debug, Deserialize)]

@@ -29,8 +29,8 @@ interface NavItem {
 
 const NAV: NavItem[] = [
   // Primary: Discovery sources everything; Overview is posture at a glance.
-  { to: "/discovery", label: "Discovery", icon: Radar, section: "primary", primary: true },
   { to: "/", label: "Overview", icon: LayoutDashboard, section: "primary" },
+  { to: "/discovery", label: "Discovery", icon: Radar, section: "primary", primary: true },
   // Workspace structure.
   { to: "/projects", label: "Projects", icon: FolderKanban, section: "workspace" },
   { to: "/assets", label: "Assets", icon: Globe, section: "workspace" },
@@ -61,15 +61,11 @@ function NavEntry({ item, collapsed }: { item: NavItem; collapsed: boolean }) {
   const linkClass = ({ isActive }: { isActive: boolean }) =>
     cn(
       "flex items-center gap-2 rounded-md px-2 transition-colors",
-      item.primary ? "h-10 text-sm font-semibold" : "h-8 text-[13px] font-medium",
+      item.primary ? "h-9 text-[13px] font-semibold" : "h-8 text-[13px] font-medium",
       collapsed && "justify-center px-0",
       isActive
-        ? item.primary
-          ? "bg-primary text-primary-foreground shadow-sm"
-          : "bg-primary/10 text-primary shadow-[inset_2px_0_0_hsl(var(--primary))]"
-        : item.primary
-          ? "bg-primary/5 text-foreground hover:bg-primary/10"
-          : "text-muted-foreground hover:bg-accent hover:text-foreground",
+        ? "bg-accent font-semibold text-foreground shadow-[inset_2px_0_0_hsl(var(--primary))]"
+        : "text-muted-foreground hover:bg-accent/70 hover:text-foreground",
     );
 
   const inner = collapsed ? (
@@ -134,11 +130,11 @@ export function Sidebar() {
         ) : null}
       </div>
 
-      <nav className="flex-1 space-y-0.5 overflow-y-auto px-2 py-2" aria-label="Main navigation">
+      <nav className="flex-1 space-y-1 overflow-y-auto px-2 py-3" aria-label="Main navigation">
         {sections.map((section) => (
           <div key={section} className="pt-1 first:pt-0">
             {!collapsed ? (
-              <p className="px-2 pb-1 pt-2 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground first:pt-0">
+              <p className="px-2 pb-1.5 pt-3 text-[10px] font-semibold uppercase tracking-widest text-muted-foreground/80 first:pt-0">
                 {SECTION_LABELS[section]}
               </p>
             ) : null}
@@ -155,8 +151,8 @@ export function Sidebar() {
       </nav>
 
       {!collapsed ? (
-        <div className="border-t px-3 py-2.5 text-[11px] leading-relaxed text-muted-foreground">
-          Local-first · scope enforced in Rust core
+        <div className="border-t px-3 py-2.5 text-[11px] text-muted-foreground">
+          Local-first · scope in Rust core
         </div>
       ) : null}
     </aside>

@@ -21,7 +21,8 @@ use sqlx::{Row, SqlitePool};
 use crate::engines::NormalizedFinding;
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    Evidence, Finding, FindingDetail, FindingObservation, FindingStatusHistoryEntry,
+    Evidence, FacetCount, Finding, FindingDetail, FindingFacets, FindingObservation,
+    FindingStatusCounts, FindingStatusHistoryEntry, SeverityCounts,
 };
 use crate::services::{audit, get_project, new_id, now_iso};
 
@@ -342,6 +343,32 @@ pub async fn list_findings(
     limit: i64,
     offset: i64,
 ) -> AppResult<(Vec<Finding>, i64)> {
+    list_findings_filtered(
+        pool,
+        profile_id,
+        project_filter,
+        severity,
+        status,
+        None,
+        query,
+        limit,
+        offset,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)] // filter surface is the API contract
+pub async fn list_findings_filtered(
+    pool: &SqlitePool,
+    profile_id: &str,
+    project_filter: Option<&str>,
+    severity: Option<&str>,
+    status: Option<&str>,
+    category: Option<&str>,
+    query: &str,
+    limit: i64,
+    offset: i64,
+) -> AppResult<(Vec<Finding>, i64)> {
     if let Some(pid) = project_filter {
         get_project(pool, profile_id, pid).await?;
     }
@@ -354,6 +381,9 @@ pub async fn list_findings(
     }
     if status.is_some() {
         where_clause.push_str(" AND f.status = ?");
+    }
+    if category.is_some() {
+        where_clause.push_str(" AND f.category = ?");
     }
     let q = query.trim();
     let fts = if q.is_empty() {
@@ -387,6 +417,9 @@ pub async fn list_findings(
     if let Some(s) = status {
         cq = cq.bind(s);
     }
+    if let Some(c) = category {
+        cq = cq.bind(c);
+    }
     if use_fts {
         cq = cq.bind(fts.as_deref().unwrap_or(""));
     } else if !q.is_empty() {
@@ -417,6 +450,9 @@ pub async fn list_findings(
     if let Some(s) = status {
         b = b.bind(s);
     }
+    if let Some(c) = category {
+        b = b.bind(c);
+    }
     if use_fts {
         b = b.bind(fts.as_deref().unwrap_or(""));
     } else if !q.is_empty() {
@@ -428,6 +464,209 @@ pub async fn list_findings(
         .fetch_all(pool)
         .await?;
     Ok((rows.iter().map(finding_from_row).collect(), total))
+}
+
+/// Facet counts over the same filter scope as `list_findings`
+/// (project/severity/status/query), so chips always show true totals.
+/// Implemented with plain bound queries (no QueryBuilder) for clarity:
+/// each dimension filter is applied only where it belongs.
+pub async fn finding_facets(
+    pool: &SqlitePool,
+    profile_id: &str,
+    project_filter: Option<&str>,
+    severity: Option<&str>,
+    status: Option<&str>,
+    query: &str,
+) -> AppResult<FindingFacets> {
+    finding_facets_filtered(
+        pool,
+        profile_id,
+        project_filter,
+        severity,
+        status,
+        None,
+        query,
+    )
+    .await
+}
+
+pub async fn finding_facets_filtered(
+    pool: &SqlitePool,
+    profile_id: &str,
+    project_filter: Option<&str>,
+    severity: Option<&str>,
+    status: Option<&str>,
+    category: Option<&str>,
+    query: &str,
+) -> AppResult<FindingFacets> {
+    if let Some(pid) = project_filter {
+        get_project(pool, profile_id, pid).await?;
+    }
+    let q = query.trim();
+    let fts = crate::search_svc::match_expr(q);
+    let use_fts = fts.is_some() && !q.is_empty();
+    let like = format!("%{}%", q.replace('%', "\\%").replace('_', "\\_"));
+
+    // Scope predicate pieces, bound in order below per query.
+    // Base binds always: profile, project?, fts?/like?, then extras.
+    let mut base_where = String::from("WHERE p.profile_id = ?");
+    if project_filter.is_some() {
+        base_where.push_str(" AND f.project_id = ?");
+    }
+    if category.is_some() {
+        base_where.push_str(" AND f.category = ?");
+    }
+    if use_fts {
+        base_where.push_str(
+            " AND f.rowid IN (SELECT rowid FROM findings_fts WHERE findings_fts MATCH ?)",
+        );
+    } else if !q.is_empty() {
+        base_where.push_str(" AND (lower(f.title) LIKE lower(?) OR lower(COALESCE(f.description,'')) LIKE lower(?) OR lower(f.fingerprint) LIKE lower(?))");
+    }
+
+    macro_rules! bind_base {
+        ($b:expr) => {{
+            let mut b = $b.bind(profile_id);
+            if let Some(pid) = project_filter {
+                b = b.bind(pid);
+            }
+            if let Some(c) = category {
+                b = b.bind(c);
+            }
+            if use_fts {
+                b = b.bind(fts.as_deref().unwrap_or(""));
+            } else if !q.is_empty() {
+                b = b.bind(&like).bind(&like).bind(&like);
+            }
+            b
+        }};
+    }
+
+    // Total (no dimension filters).
+    let total: i64 = {
+        let sql = format!(
+            "SELECT COUNT(*) FROM findings f JOIN projects p ON p.id = f.project_id {base_where}"
+        );
+        let b = bind_base!(sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(
+            sql.clone()
+        )));
+        b.fetch_one(pool).await?
+    };
+
+    // By severity (status filter applied, severity filter excluded).
+    let mut by_severity = SeverityCounts::default();
+    {
+        let mut w = base_where.clone();
+        if status.is_some() {
+            w.push_str(" AND f.status = ?");
+        }
+        let sql = format!(
+            "SELECT f.severity, COUNT(*) AS c FROM findings f JOIN projects p ON p.id = f.project_id {w} GROUP BY f.severity"
+        );
+        let b = bind_base!(sqlx::query(sqlx::AssertSqlSafe(sql.clone())));
+        let b = if let Some(s) = status { b.bind(s) } else { b };
+        let rows = b.fetch_all(pool).await?;
+        for r in &rows {
+            let key: String = r.try_get("severity").unwrap_or_default();
+            let n: i64 = r.try_get("c").unwrap_or(0);
+            match key.as_str() {
+                "critical" => by_severity.critical = n as usize,
+                "high" => by_severity.high = n as usize,
+                "medium" => by_severity.medium = n as usize,
+                "low" => by_severity.low = n as usize,
+                _ => by_severity.informational = n as usize,
+            }
+        }
+    }
+
+    // By status (severity filter applied, status filter excluded).
+    let mut by_status = FindingStatusCounts::default();
+    {
+        let mut w = base_where.clone();
+        if severity.is_some() {
+            w.push_str(" AND f.severity = ?");
+        }
+        let sql = format!(
+            "SELECT f.status, COUNT(*) AS c FROM findings f JOIN projects p ON p.id = f.project_id {w} GROUP BY f.status"
+        );
+        let b = bind_base!(sqlx::query(sqlx::AssertSqlSafe(sql.clone())));
+        let b = if let Some(s) = severity { b.bind(s) } else { b };
+        let rows = b.fetch_all(pool).await?;
+        for r in &rows {
+            let key: String = r.try_get("status").unwrap_or_default();
+            let n: i64 = r.try_get("c").unwrap_or(0);
+            match key.as_str() {
+                "new" => by_status.new = n as usize,
+                "confirmed" => by_status.confirmed = n as usize,
+                "false_positive" => by_status.false_positive = n as usize,
+                "accepted_risk" => by_status.accepted_risk = n as usize,
+                "fixed" => by_status.fixed = n as usize,
+                _ => by_status.reopened = n as usize,
+            }
+        }
+    }
+
+    // By category (all dimension filters applied).
+    let mut by_category: Vec<FacetCount> = Vec::new();
+    {
+        let mut w = base_where.clone();
+        if severity.is_some() {
+            w.push_str(" AND f.severity = ?");
+        }
+        if status.is_some() {
+            w.push_str(" AND f.status = ?");
+        }
+        let sql = format!(
+            "SELECT COALESCE(NULLIF(f.category,''),'(none)') AS k, COUNT(*) AS c FROM findings f JOIN projects p ON p.id = f.project_id {w} GROUP BY k ORDER BY c DESC LIMIT 20"
+        );
+        let b = bind_base!(sqlx::query(sqlx::AssertSqlSafe(sql.clone())));
+        let b = if let Some(s) = severity { b.bind(s) } else { b };
+        let b = if let Some(s) = status { b.bind(s) } else { b };
+        let rows = b.fetch_all(pool).await?;
+        for r in &rows {
+            by_category.push(FacetCount {
+                key: r.try_get("k").unwrap_or_default(),
+                count: r.try_get("c").unwrap_or(0),
+            });
+        }
+    }
+
+    Ok(FindingFacets {
+        total,
+        by_severity,
+        by_status,
+        by_category,
+    })
+}
+
+/// Bulk status transition for triage at scale (same validation/history as
+/// single updates; unknown ids are skipped, foreign ids refused by scope).
+pub async fn bulk_set_finding_status(
+    pool: &SqlitePool,
+    profile_id: &str,
+    finding_ids: &[String],
+    new_status: &str,
+    note: Option<&str>,
+) -> AppResult<usize> {
+    if !STATUSES.contains(&new_status) {
+        return Err(AppError::Validation(format!(
+            "invalid finding status: {new_status}"
+        )));
+    }
+    let mut updated = 0usize;
+    for fid in finding_ids.iter().take(500) {
+        // Scope-check via get_finding (profile JOIN); skip foreign/missing.
+        let current = match get_finding(pool, profile_id, fid).await {
+            Ok(f) => f,
+            Err(_) => continue,
+        };
+        if current.status == new_status {
+            continue;
+        }
+        set_finding_status(pool, profile_id, fid, new_status, note).await?;
+        updated += 1;
+    }
+    Ok(updated)
 }
 
 pub async fn finding_detail(

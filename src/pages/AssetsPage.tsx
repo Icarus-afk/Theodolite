@@ -53,7 +53,7 @@ const ASSET_TYPES = [
   "container_image",
 ] as const;
 
-const PAGE_SIZE = 50;
+const PAGE_SIZES = [25, 50, 100, 200] as const;
 
 const ASSET_TYPE_LABELS: Record<string, string> = {
   domain: "Domain",
@@ -81,16 +81,21 @@ export function AssetsPage() {
   );
   const [searchParams] = useSearchParams();
   const [projectId, setProjectId] = useState(() => searchParams.get("project") ?? "");
+  useEffect(() => { const dp = searchParams.get("project"); if (dp) app.setActiveProjectId(dp); // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
   const [typeFilter, setTypeFilter] = useState<string>("__all__");
   const [statusFilter, setStatusFilter] = useState<string>("__all__");
   const [query, setQuery] = useState("");
   const debouncedQuery = useDebouncedValue(query, 250);
   const [page, setPage] = useState(0);
+  const [pageSize, setPageSize] = useState<number>(50);
+  const [sort, setSort] = useState<string>("last_seen");
+  const [withFindingsOnly, setWithFindingsOnly] = useState(false);
   const [selected, setSelected] = useState<AssetDetail | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
 
-  const effectiveProjectId = projectId || activeProjects[0]?.id || "";
+  const effectiveProjectId = projectId || app.activeProject?.id || "";
 
   const { data, error, loading, refetch } = useAsync(
     async () => {
@@ -99,18 +104,31 @@ export function AssetsPage() {
         assetType: typeFilter === "__all__" ? null : typeFilter,
         status: statusFilter === "__all__" ? null : statusFilter,
         query: debouncedQuery,
-        limit: PAGE_SIZE,
-        offset: page * PAGE_SIZE,
+        limit: pageSize,
+        offset: page * pageSize,
+        sort,
+        withFindings: withFindingsOnly || null,
       });
     },
-    [profileId, effectiveProjectId, typeFilter, statusFilter, debouncedQuery, page],
+    [profileId, effectiveProjectId, typeFilter, statusFilter, debouncedQuery, page, pageSize, sort, withFindingsOnly],
   );
 
-  useScanLiveRefresh(() => refetch(), false);
+  const facetsReq = useAsync(
+    async () => {
+      if (!profileId || !effectiveProjectId) return null;
+      return api.getAssetFacets(profileId, effectiveProjectId);
+    },
+    [profileId, effectiveProjectId],
+  );
+
+  useScanLiveRefresh(async () => {
+    await Promise.all([refetch(), facetsReq.refetch()]);
+  }, false);
 
   const assets = data?.[0] ?? [];
   const total = data?.[1] ?? 0;
-  const pageCount = Math.max(1, Math.ceil(total / PAGE_SIZE));
+  const pageCount = Math.max(1, Math.ceil(total / pageSize));
+  const facets = facetsReq.data;
 
   // Deep link: ?asset=<id> opens the detail dialog once assets load.
   const deepLinkAsset = searchParams.get("asset");
@@ -146,6 +164,7 @@ export function AssetsPage() {
             value={effectiveProjectId}
             onChange={(id) => {
               setProjectId(id);
+              app.setActiveProjectId(id);
               setPage(0);
             }}
           />
@@ -171,7 +190,7 @@ export function AssetsPage() {
                   setQuery(e.target.value);
                   setPage(0);
                 }}
-                placeholder="Search assets…"
+                placeholder="Full-text: host, IP, URL…"
                 aria-label="Search assets"
                 className="pl-8"
               />
@@ -213,8 +232,53 @@ export function AssetsPage() {
                 <SelectItem value="archived">Archived</SelectItem>
               </SelectContent>
             </Select>
-            <span className="text-sm text-muted-foreground">{total} asset(s)</span>
+            <Select value={sort} onValueChange={(v) => { setSort(v); setPage(0); }}>
+              <SelectTrigger className="w-44" aria-label="Sort assets">
+                <SelectValue placeholder="Sort" />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="last_seen">Recently seen</SelectItem>
+                <SelectItem value="first_seen">Oldest first</SelectItem>
+                <SelectItem value="name">Name A–Z</SelectItem>
+                <SelectItem value="findings">Most findings</SelectItem>
+              </SelectContent>
+            </Select>
+            <Button
+              type="button"
+              size="sm"
+              variant={withFindingsOnly ? "default" : "outline"}
+              className="h-9 px-2.5 text-xs"
+              aria-pressed={withFindingsOnly}
+              onClick={() => { setWithFindingsOnly((v) => !v); setPage(0); }}
+            >
+              With findings{facets ? ` (${facets.withFindings})` : ""}
+            </Button>
+            <span className="text-sm text-muted-foreground">
+              {total} asset(s){facets ? ` of ${facets.total}` : ""}
+            </span>
           </div>
+
+          {facets && facets.byType.length > 0 ? (
+            <div className="mb-3 flex flex-wrap gap-1.5" role="group" aria-label="Filter by type">
+              <Button
+                type="button" size="sm" variant={typeFilter === "__all__" ? "default" : "outline"}
+                className="h-6 px-2 text-[11px]" aria-pressed={typeFilter === "__all__"}
+                onClick={() => { setTypeFilter("__all__"); setPage(0); }}
+              >
+                All types · {facets.total}
+              </Button>
+              {facets.byType.map((tc) => (
+                <Button
+                  key={tc.key}
+                  type="button" size="sm" variant={typeFilter === tc.key ? "default" : "outline"}
+                  className="h-6 px-2 text-[11px]" aria-pressed={typeFilter === tc.key}
+                  onClick={() => { setTypeFilter(tc.key); setPage(0); }}
+                >
+                  {assetTypeLabel(tc.key)} · {tc.count}
+                </Button>
+              ))}
+            </div>
+          ) : null}
 
           {error ? (
             <ErrorState error={error} onRetry={() => void refetch()} />
@@ -228,7 +292,7 @@ export function AssetsPage() {
             />
           ) : (
             <>
-              <div className="rounded-lg border bg-card">
+              <div className="panel">
                 <Table>
                   <TableHeader>
                     <TableRow>
@@ -236,6 +300,7 @@ export function AssetsPage() {
                       <TableHead>Type</TableHead>
                       <TableHead>Status</TableHead>
                       <TableHead>Source</TableHead>
+                      <TableHead className="text-right">Findings</TableHead>
                       <TableHead>Last seen</TableHead>
                     </TableRow>
                   </TableHeader>
@@ -271,6 +336,13 @@ export function AssetsPage() {
                         <TableCell className="font-mono text-xs text-muted-foreground">
                           {asset.discoverySource ?? "—"}
                         </TableCell>
+                        <TableCell className="text-right">
+                          {asset.findingCount > 0 ? (
+                            <Badge variant="destructive">{asset.findingCount}</Badge>
+                          ) : (
+                            <span className="text-xs text-muted-foreground">—</span>
+                          )}
+                        </TableCell>
                         <TableCell className="text-muted-foreground">
                           {relativeTime(asset.lastSeenAt)}
                         </TableCell>
@@ -279,9 +351,19 @@ export function AssetsPage() {
                   </TableBody>
                 </Table>
               </div>
-              <div className="mt-3 flex items-center justify-between">
-                <span className="text-sm text-muted-foreground">
+              <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+                <span className="flex items-center gap-2 text-sm text-muted-foreground">
                   Page {page + 1} of {pageCount}
+                  <Select value={String(pageSize)} onValueChange={(v) => { setPageSize(Number(v)); setPage(0); }}>
+                    <SelectTrigger className="h-7 w-24 text-xs" aria-label="Assets per page">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {PAGE_SIZES.map((n) => (
+                        <SelectItem key={n} value={String(n)}>{n} / page</SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
                 </span>
                 <div className="flex gap-2">
                   <Button
@@ -356,6 +438,7 @@ function AssetDetailView({
       <div className="flex flex-wrap gap-2">
         <Badge variant="secondary">{assetTypeLabel(asset.assetType)}</Badge>
         <Badge variant={asset.status === "active" ? "success" : "outline"}>{asset.status}</Badge>
+        {asset.findingCount > 0 ? <Badge variant="destructive">{asset.findingCount} finding(s)</Badge> : null}
         {asset.discoverySource ? <Badge variant="outline">{asset.discoverySource}</Badge> : null}
       </div>
 

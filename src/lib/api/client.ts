@@ -12,6 +12,8 @@ import {
   type ApiError,
   type Asset,
   type AssetDetail,
+  type AssetFacets,
+  type FindingFacets,
   type BackupResult,
   type CredentialEntry,
   type ProfileAuthState,
@@ -287,6 +289,8 @@ export const listAssets = (
     query?: string;
     limit?: number;
     offset?: number;
+    sort?: string | null;
+    withFindings?: boolean | null;
   },
 ) =>
   call<[Asset[], number]>("list_assets_cmd", {
@@ -297,7 +301,12 @@ export const listAssets = (
     query: opts?.query ?? "",
     limit: opts?.limit ?? 100,
     offset: opts?.offset ?? 0,
+    sort: opts?.sort ?? null,
+    withFindings: opts?.withFindings ?? null,
   });
+
+export const getAssetFacets = (profileId: string, projectId: string) =>
+  call<AssetFacets>("asset_facets_cmd", { profileId, projectId });
 
 export const getAsset = (profileId: string, assetId: string) =>
   call<Asset>("get_asset_cmd", { profileId, assetId });
@@ -319,6 +328,7 @@ export const listFindings = (
     query?: string;
     limit?: number;
     offset?: number;
+    category?: string | null;
   },
 ) =>
   call<[Finding[], number]>("list_findings_cmd", {
@@ -329,6 +339,36 @@ export const listFindings = (
     query: opts?.query ?? "",
     limit: opts?.limit ?? 100,
     offset: opts?.offset ?? 0,
+    category: opts?.category ?? null,
+  });
+
+export const getFindingFacets = (
+  profileId: string,
+  opts?: {
+    projectId?: string | null;
+    severity?: string | null;
+    status?: string | null;
+    query?: string;
+    category?: string | null;
+  },
+) =>
+  call<FindingFacets>("finding_facets_cmd", {
+    profileId,
+    projectId: opts?.projectId ?? null,
+    severity: opts?.severity ?? null,
+    status: opts?.status ?? null,
+    query: opts?.query ?? "",
+    category: opts?.category ?? null,
+  });
+
+export const bulkSetFindingStatus = (
+  profileId: string,
+  findingIds: string[],
+  status: string,
+  note?: string | null,
+) =>
+  call<number>("bulk_set_finding_status_cmd", {
+    input: { profileId, findingIds, status, note: note ?? null },
   });
 
 export const getFinding = (profileId: string, findingId: string) =>
@@ -537,6 +577,12 @@ export const lookupCves = (profileId: string, projectId: string) =>
 
 export const listTechnologies = (profileId: string, projectId: string) =>
   call<Technology[]>("list_technologies_cmd", { profileId, projectId });
+
+export const getCveLastStatus = (profileId: string, projectId: string) =>
+  call<{ osvAvailable: boolean; nvdAvailable: boolean }>("cve_last_status_cmd", {
+    profileId,
+    projectId,
+  });
 
 export const cveLastChecked = (profileId: string, projectId: string) =>
   call<string | null>("cve_last_checked_cmd", { profileId, projectId });

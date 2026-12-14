@@ -814,6 +814,8 @@ async fn live_cve_lookup_against_osv_creates_findings() {
         package: Some("jquery".into()),
         confidence: 90,
         evidence: vec!["live test fixture".into()],
+        asset_count: 0,
+        finding_count: 0,
     };
     assets_svc::upsert_asset(
         &pool,
@@ -1091,6 +1093,380 @@ async fn pdf_report_generates_real_pdf_artifact() {
         .await
         .unwrap();
     assert!(std::fs::read(&dest).unwrap().starts_with(b"%PDF"));
+}
+
+/// CVE page backend: category-filtered lists/facets return only CVE
+/// findings (even past any client cap), and technology enrichment
+/// reports asset + finding counts.
+#[tokio::test]
+async fn cve_category_filter_and_tech_counts() {
+    let (pool, _dir) = fresh_pool().await;
+    let (profile, _ws, project) = seed(&pool).await;
+
+    let aid = assets_svc::upsert_asset(
+        &pool,
+        &project,
+        None,
+        &UpsertInput {
+            asset_type: "web_application".into(),
+            canonical_value: "https://a.example.com".into(),
+            display_name: None,
+            status: "active".into(),
+            source: "httpx".into(),
+            metadata: json!({ "technologies": [{
+                "slug": "nginx", "name": "Nginx", "version": "1.24.0",
+                "category": "web-server",
+                "cpe": "cpe:2.3:a:nginx:nginx:1.24.0:*:*:*:*:*:*:*",
+                "ecosystem": null, "package": null,
+                "confidence": 90, "evidence": ["Server: nginx/1.24.0"]
+            }] }),
+            relationship: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let mk = |title: &str, cat: &str| theodolite_lib::engines::NormalizedFinding {
+        title: title.into(),
+        description: None,
+        category: Some(cat.into()),
+        severity: "high".into(),
+        scanner_severity: Some("high".into()),
+        confidence: "high".into(),
+        affected_asset_type: Some("web_application".into()),
+        affected_asset_value: Some("https://a.example.com".into()),
+        location: None,
+        remediation: None,
+        external_refs: vec![],
+        evidence: vec![],
+        metadata: json!({}),
+    };
+    // 3 CVE findings + 2 other findings sharing the asset.
+    findings_svc::ingest_finding(
+        &pool,
+        &project,
+        None,
+        "osv",
+        &mk("Nginx 1.24.0: CVE-2024-0001", "cve_intelligence"),
+        Some(&aid),
+    )
+    .await
+    .unwrap();
+    findings_svc::ingest_finding(
+        &pool,
+        &project,
+        None,
+        "nvd",
+        &mk("Nginx 1.24.0: CVE-2024-0002", "cve_intelligence"),
+        Some(&aid),
+    )
+    .await
+    .unwrap();
+    findings_svc::ingest_finding(
+        &pool,
+        &project,
+        None,
+        "osv",
+        &mk("Nginx 1.24.0: CVE-2024-0003", "cve_intelligence"),
+        Some(&aid),
+    )
+    .await
+    .unwrap();
+    findings_svc::ingest_finding(
+        &pool,
+        &project,
+        None,
+        "test",
+        &mk("Missing HSTS", "web_security"),
+        Some(&aid),
+    )
+    .await
+    .unwrap();
+    findings_svc::ingest_finding(
+        &pool,
+        &project,
+        None,
+        "test",
+        &mk("Weak cookie", "cookie_security"),
+        Some(&aid),
+    )
+    .await
+    .unwrap();
+
+    // Category filter: only CVE rows, correct total.
+    let (rows, total) = findings_svc::list_findings_filtered(
+        &pool,
+        &profile,
+        Some(&project),
+        None,
+        None,
+        Some("cve_intelligence"),
+        "",
+        10,
+        0,
+    )
+    .await
+    .unwrap();
+    assert_eq!(total, 3);
+    assert!(rows
+        .iter()
+        .all(|f| f.category.as_deref() == Some("cve_intelligence")));
+
+    // Pagination still respected under category filter.
+    let (page2, _t2) = findings_svc::list_findings_filtered(
+        &pool,
+        &profile,
+        Some(&project),
+        None,
+        None,
+        Some("cve_intelligence"),
+        "",
+        2,
+        2,
+    )
+    .await
+    .unwrap();
+    assert_eq!(page2.len(), 1);
+
+    // Facets scoped to category.
+    let facets = findings_svc::finding_facets_filtered(
+        &pool,
+        &profile,
+        Some(&project),
+        None,
+        None,
+        Some("cve_intelligence"),
+        "",
+    )
+    .await
+    .unwrap();
+    assert_eq!(facets.total, 3);
+    assert_eq!(facets.by_severity.high, 3);
+
+    // Technology enrichment: nginx on 1 asset with 3 CVE findings.
+    let techs = theodolite_lib::cve_svc::collect_technologies(&pool, &project).await;
+    let nginx = techs
+        .iter()
+        .find(|t| t.slug == "nginx")
+        .expect("nginx tech");
+    assert_eq!(nginx.asset_count, 1);
+    assert_eq!(nginx.finding_count, 3);
+}
+
+/// Scale triage: facet totals are server-side truth, bulk status updates
+/// move many rows atomically, asset finding counts/sort work, and the
+/// built-in port prober finds a listening socket.
+#[tokio::test]
+async fn scale_facets_bulk_and_port_probe() {
+    let (pool, _dir) = fresh_pool().await;
+    let (profile, _ws, project) = seed(&pool).await;
+    services::add_scope_rule(
+        &pool,
+        &profile,
+        &project,
+        ScopeKind::Domain,
+        "example.com",
+        RuleEffect::Allow,
+        None,
+    )
+    .await
+    .unwrap();
+
+    // Assets.
+    let mut asset_ids = Vec::new();
+    for v in ["a.example.com", "b.example.com", "c.example.com"] {
+        let id = assets_svc::upsert_asset(
+            &pool,
+            &project,
+            None,
+            &UpsertInput {
+                asset_type: "hostname".into(),
+                canonical_value: v.into(),
+                display_name: None,
+                status: "active".into(),
+                source: "test".into(),
+                metadata: json!({}),
+                relationship: None,
+            },
+        )
+        .await
+        .unwrap();
+        asset_ids.push(id);
+    }
+
+    let mk = |title: &str, sev: &str, asset: &str| theodolite_lib::engines::NormalizedFinding {
+        title: title.into(),
+        description: Some("d".into()),
+        category: Some("web_security".into()),
+        severity: sev.into(),
+        scanner_severity: Some(sev.into()),
+        confidence: "high".into(),
+        affected_asset_type: Some("hostname".into()),
+        affected_asset_value: Some(asset.into()),
+        location: Some(asset.into()),
+        remediation: None,
+        external_refs: vec![],
+        evidence: vec![],
+        metadata: json!({}),
+    };
+    let (f1, _) = findings_svc::ingest_finding(
+        &pool,
+        &project,
+        None,
+        "test",
+        &mk("Missing HSTS", "high", "a.example.com"),
+        Some(&asset_ids[0]),
+    )
+    .await
+    .unwrap();
+    let (f2, _) = findings_svc::ingest_finding(
+        &pool,
+        &project,
+        None,
+        "test",
+        &mk("Missing HSTS", "high", "b.example.com"),
+        Some(&asset_ids[1]),
+    )
+    .await
+    .unwrap();
+    let (f3, _) = findings_svc::ingest_finding(
+        &pool,
+        &project,
+        None,
+        "test",
+        &mk("Weak cookie", "low", "a.example.com"),
+        Some(&asset_ids[0]),
+    )
+    .await
+    .unwrap();
+
+    // Facets: totals + dimensions.
+    let facets = findings_svc::finding_facets(&pool, &profile, Some(&project), None, None, "")
+        .await
+        .unwrap();
+    assert_eq!(facets.total, 3);
+    assert_eq!(facets.by_severity.high, 2);
+    assert_eq!(facets.by_severity.low, 1);
+    assert_eq!(facets.by_status.new, 3);
+    assert_eq!(facets.by_category.len(), 1);
+    assert_eq!(facets.by_category[0].count, 3);
+
+    // Facets respect query scope.
+    let facets_q =
+        findings_svc::finding_facets(&pool, &profile, Some(&project), None, None, "cookie")
+            .await
+            .unwrap();
+    assert_eq!(facets_q.total, 1);
+
+    // Bulk: confirm both HSTS rows at once.
+    let n = findings_svc::bulk_set_finding_status(
+        &pool,
+        &profile,
+        &[f1.clone(), f2.clone()],
+        "confirmed",
+        Some("bulk"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(n, 2);
+    let facets2 = findings_svc::finding_facets(&pool, &profile, Some(&project), None, None, "")
+        .await
+        .unwrap();
+    assert_eq!(facets2.by_status.confirmed, 2);
+    assert_eq!(facets2.by_status.new, 1);
+
+    // Asset facets + finding counts + sort.
+    let af = assets_svc::asset_facets(&pool, &profile, &project)
+        .await
+        .unwrap();
+    assert_eq!(af.total, 3);
+    assert_eq!(af.with_findings, 2);
+    let (rows, _) = assets_svc::list_assets_with_options(
+        &pool, &profile, &project, None, None, "", 10, 0, "findings", false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(rows[0].canonical_value, "a.example.com");
+    assert_eq!(rows[0].finding_count, 2);
+    let (rows_wf, total_wf) = assets_svc::list_assets_with_options(
+        &pool,
+        &profile,
+        &project,
+        None,
+        None,
+        "",
+        10,
+        0,
+        "last_seen",
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(total_wf, 2);
+    assert!(rows_wf.iter().all(|r| r.finding_count > 0));
+
+    // Built-in port prober against a listening socket.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let out = theodolite_lib::engines::builtins::run_port_probe(&json!({
+        "targets": ["127.0.0.1"],
+        "ports": [port, 1],
+        "concurrency": 4,
+    }))
+    .await;
+    assert!(
+        out.observations
+            .iter()
+            .any(|o| o.asset_type == "service" && o.canonical_value.contains(&format!(":{port}/"))),
+        "expected open service observation, got: {:?}",
+        out.observations
+            .iter()
+            .map(|o| o.canonical_value.clone())
+            .collect::<Vec<_>>()
+    );
+    drop(listener);
+
+    // Crawl cap: katana adapter caps/dedupes (unit-level via output shape
+    // is covered by the cap constants; here assert built-in crawl is
+    // page-bounded against a local fixture).
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_string("<html><a href=\"/x\">x</a></html>"),
+        )
+        .mount(&server)
+        .await;
+    let ip_rule_host = url::Url::parse(&server.uri())
+        .unwrap()
+        .host_str()
+        .unwrap()
+        .to_string();
+    services::add_scope_rule(
+        &pool,
+        &profile,
+        &project,
+        ScopeKind::IpAddress,
+        &ip_rule_host,
+        RuleEffect::Allow,
+        None,
+    )
+    .await
+    .unwrap();
+    let rules = services::fetch_rules(&pool, &project).await.unwrap();
+    let crawl_out = theodolite_lib::engines::builtins::run_crawl(&json!({
+        "seeds": [format!("{}/", server.uri())],
+        "scope_rules": serde_json::to_value(&rules).unwrap(),
+        "max_pages": 2,
+        "max_depth": 2,
+        "timeout_secs": 5,
+    }))
+    .await;
+    assert!(
+        crawl_out.observations.len() <= 2,
+        "crawl must respect max_pages, got {}",
+        crawl_out.observations.len()
+    );
+    let _ = f3;
 }
 
 /// FTS5: global search finds findings/assets/scans by words in any field,

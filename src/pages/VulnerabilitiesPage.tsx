@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { Link, useParams } from "react-router-dom";
-import { Bug, History, Play, Search } from "lucide-react";
+import { Bug, ChevronDown, ChevronRight, History, Layers, List, Play, Search } from "lucide-react";
 
 import { useApp } from "@/context/AppContext";
 import { useToast } from "@/context/ToastContext";
@@ -39,13 +39,15 @@ import {
 } from "@/components/patterns/SeverityBadge";
 import { StartScanDialog } from "@/components/dialogs/StartScanDialog";
 import { formatDateTime, relativeTime } from "@/lib/utils";
-import { FindingsBySeverityBars } from "@/components/patterns/charts";
 import { cn } from "@/lib/utils";
 
 const SEVERITIES = ["critical", "high", "medium", "low", "informational"] as const;
 
+const PAGE_SIZES = [25, 50, 100] as const;
+
 export function VulnerabilitiesPage() {
   const app = useApp();
+  const toast = useToast();
   const profileId = app.activeProfile?.id;
   const [query, setQuery] = useState("");
   const debounced = useDebouncedValue(query, 250);
@@ -54,33 +56,94 @@ export function VulnerabilitiesPage() {
   const [projectFilter, setProjectFilter] = useState<string>("__all__");
   const [page, setPage] = useState(0);
   const [previewId, setPreviewId] = useState<string | null>(null);
+  const [pageSize, setPageSize] = useState<number>(50);
+  // Triage at scale: default to open work; finished items hide behind chips.
+  const [statusPreset, setStatusPreset] = useState<string>("open");
+  const [groupByTitle, setGroupByTitle] = useState(true);
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [expandedTitles, setExpandedTitles] = useState<Set<string>>(new Set());
+  const [bulkBusy, setBulkBusy] = useState(false);
+
+  const statusParam =
+    statusPreset === "open" ? null : statusPreset === "__all__" ? null : statusPreset;
 
   const { data, error, loading, refetch } = useAsync(
     async () => {
       if (!profileId) return null;
       return api.listFindings(profileId, {
-        projectId: projectFilter === "__all__" ? null : projectFilter,
+        projectId: projectFilter === "__all__" ? (app.activeProject?.id ?? null) : projectFilter,
         severity: severity === "__all__" ? null : severity,
-        status: status === "__all__" ? null : status,
+        status: statusParam,
         query: debounced,
-        limit: 50,
-        offset: page * 50,
+        limit: pageSize,
+        offset: page * pageSize,
       });
     },
-    [profileId, severity, status, projectFilter, debounced, page],
+    [profileId, severity, statusParam, projectFilter, debounced, page, pageSize, app.activeProject?.id],
   );
 
-  useScanLiveRefresh(() => refetch(), false);
+  const facetsReq = useAsync(
+    async () => {
+      if (!profileId) return null;
+      return api.getFindingFacets(profileId, {
+        projectId: projectFilter === "__all__" ? (app.activeProject?.id ?? null) : projectFilter,
+        severity: severity === "__all__" ? null : severity,
+        status: statusParam,
+        query: debounced,
+      });
+    },
+    [profileId, severity, statusParam, projectFilter, debounced, app.activeProject?.id],
+  );
+
+  useScanLiveRefresh(async () => {
+    await Promise.all([refetch(), facetsReq.refetch()]);
+  }, false);
 
   const findings = useMemo(() => data?.[0] ?? [], [data]);
   const total = data?.[1] ?? 0;
+  const facets = facetsReq.data;
+  const pageCount = Math.max(1, Math.ceil(total / pageSize));
 
-  const countsBySeverity = useMemo(() => {
-    const counts: Record<string, number> = {};
-    // Only current page — label honestly.
-    for (const f of findings) counts[f.severity] = (counts[f.severity] ?? 0) + 1;
-    return counts;
+  // Client-side rollup by exact title (same title = same check on many
+  // hosts — the dominant shape at 13k-asset scale). Grouped view shows
+  // one row per title with host counts; expand to triage individuals.
+  const titleGroups = useMemo(() => {
+    const map = new Map<string, typeof findings>();
+    for (const f of findings) {
+      const list = map.get(f.title) ?? [];
+      list.push(f);
+      map.set(f.title, list);
+    }
+    return [...map.entries()]
+      .map(([title, items]) => ({ title, items }))
+      .sort((a, b) => b.items.length - a.items.length);
   }, [findings]);
+
+  const toggleSelect = (id: string) => {
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+  const selectPage = () => setSelected(new Set(findings.map((f) => f.id)));
+  const clearSelection = () => setSelected(new Set());
+
+  const applyBulk = async (newStatus: string, label: string) => {
+    if (!profileId || selected.size === 0) return;
+    setBulkBusy(true);
+    try {
+      const n = await api.bulkSetFindingStatus(profileId, [...selected], newStatus, `Bulk triage: ${label}`);
+      toast.success(`Updated ${n} finding(s)`, label);
+      clearSelection();
+      await Promise.all([refetch(), facetsReq.refetch()]);
+    } catch (e) {
+      toast.error("Bulk update failed", toApiError(e).message);
+    } finally {
+      setBulkBusy(false);
+    }
+  };
 
   return (
     <div className="page-shell">
@@ -96,30 +159,84 @@ export function VulnerabilitiesPage() {
         }
       />
 
-      <div className="mb-4 grid gap-4 lg:grid-cols-[1fr_320px]">
-        <div className="rounded border bg-card px-4 py-3">
-          <p className="mb-2 text-xs font-medium text-muted-foreground">
-            Findings on this page by severity ({findings.length} shown)
-          </p>
-          <FindingsBySeverityBars
-            data={SEVERITIES.map((sev) => ({
-              name: sev === "informational" ? "Info" : sev,
-              key: sev,
-              value: countsBySeverity[sev] ?? 0,
-            }))}
-          />
-        </div>
-        <div className="flex flex-col justify-end gap-2">
-          <div className="flex flex-wrap gap-2">
-            {SEVERITIES.map((sev) => (
-              <span key={sev} className="flex items-center gap-1.5 text-xs text-muted-foreground">
-                <SeverityBadge severity={sev} />
-                <span>{countsBySeverity[sev] ?? 0}</span>
+      <div className="mb-4 panel px-4 py-3" aria-label="Finding totals">
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+          <span className="text-sm">
+            <strong>{facets ? facets.total : total}</strong>{" "}
+            <span className="text-muted-foreground">finding(s) matching filters</span>
+          </span>
+          {facets ? (
+            <>
+              <span className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                <SeverityBadge severity="critical" /> {facets.bySeverity.critical}
               </span>
+              <span className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                <SeverityBadge severity="high" /> {facets.bySeverity.high}
+              </span>
+              <span className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                <SeverityBadge severity="medium" /> {facets.bySeverity.medium}
+              </span>
+              <span className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                <SeverityBadge severity="low" /> {facets.bySeverity.low}
+              </span>
+              <span className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                <SeverityBadge severity="informational" /> {facets.bySeverity.informational}
+              </span>
+              <span className="text-xs text-muted-foreground">
+                new {facets.byStatus.new} · confirmed {facets.byStatus.confirmed} · fixed {facets.byStatus.fixed} · FP {facets.byStatus.falsePositive}
+              </span>
+            </>
+          ) : (
+            <span className="text-xs text-muted-foreground">loading totals…</span>
+          )}
+        </div>
+        {facets && facets.byCategory.length > 0 ? (
+          <div className="mt-2 flex flex-wrap gap-1.5">
+            {facets.byCategory.slice(0, 8).map((c) => (
+              <Badge key={c.key} variant="outline" className="text-[11px]">
+                {c.key} · {c.count}
+              </Badge>
             ))}
           </div>
-          <span className="text-sm text-muted-foreground">{total} finding(s) total</span>
-        </div>
+        ) : null}
+      </div>
+
+      <div className="mb-3 flex flex-wrap items-center gap-2" role="group" aria-label="Status presets">
+        {[
+          { id: "open", label: "Open work" },
+          { id: "__all__", label: "All statuses" },
+          { id: "new", label: "New" },
+          { id: "confirmed", label: "Confirmed" },
+          { id: "fixed", label: "Fixed" },
+        ].map((pr) => (
+          <Button
+            key={pr.id}
+            type="button"
+            size="sm"
+            variant={statusPreset === pr.id ? "default" : "outline"}
+            className="h-7 px-2.5 text-xs"
+            aria-pressed={statusPreset === pr.id}
+            onClick={() => { setStatusPreset(pr.id); setPage(0); }}
+          >
+            {pr.label}
+          </Button>
+        ))}
+        <span className="mx-1 h-4 w-px bg-border" aria-hidden />
+        <Button
+          type="button"
+          size="sm"
+          variant={groupByTitle ? "default" : "outline"}
+          className="h-7 px-2.5 text-xs"
+          aria-pressed={groupByTitle}
+          onClick={() => setGroupByTitle((g) => !g)}
+        >
+          {groupByTitle ? <Layers className="h-3.5 w-3.5" aria-hidden /> : <List className="h-3.5 w-3.5" aria-hidden />}
+          {groupByTitle ? "Grouped by check" : "Flat list"}
+        </Button>
+        <span className="ml-auto text-xs text-muted-foreground">
+          {selected.size > 0 ? `${selected.size} selected · ` : ""}
+          {total} total · page {page + 1} of {pageCount}
+        </span>
       </div>
 
       <div className="mb-4 flex flex-wrap items-center gap-2">
@@ -185,46 +302,167 @@ export function VulnerabilitiesPage() {
         />
       ) : (
         <>
-          <div className="rounded-lg border bg-card">
+          {selected.size > 0 ? (
+            <div
+              className="mb-2 flex flex-wrap items-center gap-2 rounded-lg border border-primary/30 bg-primary/5 px-3 py-2"
+              role="toolbar"
+              aria-label="Bulk triage actions"
+            >
+              <span className="text-sm font-medium">{selected.size} selected</span>
+              <Button size="sm" variant="outline" className="h-7 px-2.5 text-xs" disabled={bulkBusy} onClick={() => void applyBulk("confirmed", "Confirmed")}>
+                Confirm all
+              </Button>
+              <Button size="sm" variant="outline" className="h-7 px-2.5 text-xs" disabled={bulkBusy} onClick={() => void applyBulk("false_positive", "False positive")}>
+                False positive
+              </Button>
+              <Button size="sm" variant="outline" className="h-7 px-2.5 text-xs" disabled={bulkBusy} onClick={() => void applyBulk("accepted_risk", "Accepted risk")}>
+                Accept risk
+              </Button>
+              <Button size="sm" variant="outline" className="h-7 px-2.5 text-xs" disabled={bulkBusy} onClick={() => void applyBulk("fixed", "Marked fixed")}>
+                Mark fixed
+              </Button>
+              <Button size="sm" variant="ghost" className="h-7 px-2.5 text-xs" disabled={bulkBusy} onClick={clearSelection}>
+                Clear
+              </Button>
+              {bulkBusy ? <span className="text-xs text-muted-foreground">working…</span> : null}
+            </div>
+          ) : null}
+
+          <div className="panel">
             <Table>
               <TableHeader>
                 <TableRow>
+                  <TableHead className="w-10">
+                    <input
+                      type="checkbox"
+                      aria-label="Select all findings on this page"
+                      checked={findings.length > 0 && findings.every((f) => selected.has(f.id))}
+                      onChange={(e) => (e.target.checked ? selectPage() : clearSelection())}
+                    />
+                  </TableHead>
                   <TableHead>Finding</TableHead>
                   <TableHead>Severity</TableHead>
                   <TableHead>Confidence</TableHead>
                   <TableHead>Status</TableHead>
-                  <TableHead>Sources</TableHead>
+                  <TableHead>Category</TableHead>
                   <TableHead>Last detected</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {findings.map((f) => (
-                  <TableRow key={f.id} className="cursor-pointer" onClick={() => setPreviewId(f.id)}>
-                    <TableCell>
-                      <button
-                        type="button"
-                        className="text-left font-medium text-primary hover:underline"
-                        onClick={(e) => { e.stopPropagation(); setPreviewId(f.id); }}
-                      >
-                        {f.title}
-                      </button>
-                      {f.location ? (
-                        <span className="block max-w-md truncate font-mono text-xs text-muted-foreground">{f.location}</span>
-                      ) : null}
-                    </TableCell>
-                    <TableCell>
-                      <SeverityBadge severity={f.severity} />
-                    </TableCell>
-                    <TableCell>
-                      <Badge variant="outline" className="capitalize">{f.confidence}</Badge>
-                    </TableCell>
-                    <TableCell>
-                      <FindingStatusBadge status={f.status} />
-                    </TableCell>
-                    <TableCell className="text-xs text-muted-foreground">{f.category ?? "—"}</TableCell>
-                    <TableCell className="text-muted-foreground">{relativeTime(f.lastDetectedAt)}</TableCell>
-                  </TableRow>
-                ))}
+                {groupByTitle
+                  ? titleGroups.map((group) => {
+                      const first = group.items[0];
+                      const expanded = expandedTitles.has(group.title);
+                      const groupSelected = group.items.every((f) => selected.has(f.id));
+                      const toggleGroup = () =>
+                        setExpandedTitles((prev) => {
+                          const next = new Set(prev);
+                          if (next.has(group.title)) next.delete(group.title);
+                          else next.add(group.title);
+                          return next;
+                        });
+                      return (
+                        <>
+                          <TableRow key={group.title} className={cn(selected.size > 0 && "bg-muted/30")}>
+                            <TableCell>
+                              <input
+                                type="checkbox"
+                                aria-label={`Select all ${group.items.length} findings titled ${group.title}`}
+                                checked={groupSelected}
+                                onChange={(e) => {
+                                  setSelected((prev) => {
+                                    const next = new Set(prev);
+                                    for (const f of group.items) {
+                                      if (e.target.checked) next.add(f.id);
+                                      else next.delete(f.id);
+                                    }
+                                    return next;
+                                  });
+                                }}
+                              />
+                            </TableCell>
+                            <TableCell>
+                              <button
+                                type="button"
+                                className="flex items-center gap-1.5 text-left font-medium hover:underline"
+                                aria-expanded={expanded}
+                                onClick={toggleGroup}
+                              >
+                                {expanded ? <ChevronDown className="h-4 w-4 shrink-0" aria-hidden /> : <ChevronRight className="h-4 w-4 shrink-0" aria-hidden />}
+                                {group.title}
+                                <Badge variant="secondary" className="shrink-0">
+                                  ×{group.items.length} host{group.items.length === 1 ? "" : "s"}
+                                </Badge>
+                              </button>
+                              {first.location ? (
+                                <span className="mt-0.5 block max-w-md truncate font-mono text-xs text-muted-foreground">{first.location}</span>
+                              ) : null}
+                            </TableCell>
+                            <TableCell><SeverityBadge severity={first.severity} /></TableCell>
+                            <TableCell><Badge variant="outline" className="capitalize">{first.confidence}</Badge></TableCell>
+                            <TableCell><FindingStatusBadge status={first.status} /></TableCell>
+                            <TableCell className="text-xs text-muted-foreground">{first.category ?? "—"}</TableCell>
+                            <TableCell className="text-muted-foreground">{relativeTime(first.lastDetectedAt)}</TableCell>
+                          </TableRow>
+                          {expanded
+                            ? group.items.map((f) => (
+                                <TableRow key={f.id} className="cursor-pointer bg-muted/20 hover:bg-muted/40" onClick={() => setPreviewId(f.id)}>
+                                  <TableCell>
+                                    <input
+                                      type="checkbox"
+                                      aria-label={`Select finding ${f.title}`}
+                                      checked={selected.has(f.id)}
+                                      onClick={(e) => e.stopPropagation()}
+                                      onChange={(e) => { e.stopPropagation(); toggleSelect(f.id); }}
+                                    />
+                                  </TableCell>
+                                  <TableCell>
+                                    <span className="font-medium text-primary">{f.title}</span>
+                                    {f.location ? (
+                                      <span className="block max-w-md truncate font-mono text-xs text-muted-foreground">{f.location}</span>
+                                    ) : null}
+                                  </TableCell>
+                                  <TableCell><SeverityBadge severity={f.severity} /></TableCell>
+                                  <TableCell><Badge variant="outline" className="capitalize">{f.confidence}</Badge></TableCell>
+                                  <TableCell><FindingStatusBadge status={f.status} /></TableCell>
+                                  <TableCell className="text-xs text-muted-foreground">{f.category ?? "—"}</TableCell>
+                                  <TableCell className="text-muted-foreground">{relativeTime(f.lastDetectedAt)}</TableCell>
+                                </TableRow>
+                              ))
+                            : null}
+                        </>
+                      );
+                    })
+                  : findings.map((f) => (
+                      <TableRow key={f.id} className="cursor-pointer" onClick={() => setPreviewId(f.id)}>
+                        <TableCell>
+                          <input
+                            type="checkbox"
+                            aria-label={`Select finding ${f.title}`}
+                            checked={selected.has(f.id)}
+                            onClick={(e) => e.stopPropagation()}
+                            onChange={(e) => { e.stopPropagation(); toggleSelect(f.id); }}
+                          />
+                        </TableCell>
+                        <TableCell>
+                          <button
+                            type="button"
+                            className="text-left font-medium text-primary hover:underline"
+                            onClick={(e) => { e.stopPropagation(); setPreviewId(f.id); }}
+                          >
+                            {f.title}
+                          </button>
+                          {f.location ? (
+                            <span className="block max-w-md truncate font-mono text-xs text-muted-foreground">{f.location}</span>
+                          ) : null}
+                        </TableCell>
+                        <TableCell><SeverityBadge severity={f.severity} /></TableCell>
+                        <TableCell><Badge variant="outline" className="capitalize">{f.confidence}</Badge></TableCell>
+                        <TableCell><FindingStatusBadge status={f.status} /></TableCell>
+                        <TableCell className="text-xs text-muted-foreground">{f.category ?? "—"}</TableCell>
+                        <TableCell className="text-muted-foreground">{relativeTime(f.lastDetectedAt)}</TableCell>
+                      </TableRow>
+                    ))}
               </TableBody>
             </Table>
           </div>
@@ -232,13 +470,25 @@ export function VulnerabilitiesPage() {
             findingId={previewId}
             open={previewId !== null}
             onOpenChange={(o) => { if (!o) setPreviewId(null); }}
-            onChanged={() => void refetch()}
+            onChanged={() => { void refetch(); void facetsReq.refetch(); }}
           />
-          <div className="mt-3 flex items-center justify-between">
-            <span className="text-sm text-muted-foreground">Page {page + 1}</span>
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+            <span className="flex items-center gap-2 text-sm text-muted-foreground">
+              Page {page + 1} of {pageCount} · {total} total
+              <Select value={String(pageSize)} onValueChange={(v) => { setPageSize(Number(v)); setPage(0); }}>
+                <SelectTrigger className="h-7 w-20 text-xs" aria-label="Findings per page">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {PAGE_SIZES.map((n) => (
+                    <SelectItem key={n} value={String(n)}>{n} / page</SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </span>
             <div className="flex gap-2">
               <Button variant="outline" size="sm" disabled={page <= 0} onClick={() => setPage((p) => p - 1)}>Previous</Button>
-              <Button variant="outline" size="sm" disabled={(page + 1) * 50 >= total} onClick={() => setPage((p) => p + 1)}>Next</Button>
+              <Button variant="outline" size="sm" disabled={page + 1 >= pageCount} onClick={() => setPage((p) => p + 1)}>Next</Button>
             </div>
           </div>
         </>
@@ -331,9 +581,9 @@ export function FindingDetailPage() {
         }
       />
 
-      <div className="grid gap-5 lg:grid-cols-[1fr_320px]">
-        <div className="min-w-0 space-y-5">
-          <section className="rounded-lg border bg-card p-5" aria-label="Finding details">
+      <div className="grid gap-4 lg:grid-cols-[1fr_320px]">
+        <div className="min-w-0 space-y-4">
+          <section className="panel p-5" aria-label="Finding details">
             <dl className="grid gap-3 text-sm sm:grid-cols-2">
               <div>
                 <dt className="text-muted-foreground">Severity (Theodolite-normalized)</dt>
@@ -422,7 +672,7 @@ export function FindingDetailPage() {
             {detail.observations.length === 0 ? (
               <p className="text-sm text-muted-foreground">No correlated observations yet.</p>
             ) : (
-              <div className="overflow-x-auto rounded-lg border bg-card">
+              <div className="overflow-x-auto panel">
                 <Table>
                   <TableHeader>
                     <TableRow>
@@ -446,8 +696,8 @@ export function FindingDetailPage() {
           </section>
         </div>
 
-        <aside className="space-y-5">
-          <section className="rounded-lg border bg-card p-4" aria-label="Triage">
+        <aside className="space-y-4">
+          <section className="panel p-4" aria-label="Triage">
             <h2 className="text-sm font-semibold">Triage</h2>
             <p className="mt-1 text-xs text-muted-foreground">
               Scanner output is never auto-confirmed. Your decision is recorded in the audit trail.
@@ -521,7 +771,7 @@ export function FindingDetailPage() {
             </form>
           </section>
 
-          <section className="rounded-lg border bg-card p-4" aria-label="Status history">
+          <section className="panel p-4" aria-label="Status history">
             <h2 className="flex items-center gap-2 text-sm font-semibold">
               <History className="h-4 w-4" aria-hidden /> Status history
             </h2>

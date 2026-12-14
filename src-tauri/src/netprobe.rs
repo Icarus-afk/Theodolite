@@ -999,3 +999,19 @@ pub fn redact_body_sample(body: &str, extra: &[String]) -> String {
     let (redacted, _) = redact::summarize(body, 2000, extra);
     redacted
 }
+
+/// Most common TCP ports (nmap top-100/1000 style ordering, trimmed).
+/// Used by the built-in port prober when nmap is unavailable.
+pub fn top_ports(n: usize) -> Vec<u16> {
+    const ALL: &[u16] = &[
+        80, 443, 22, 21, 25, 3389, 3306, 8080, 8443, 53, 110, 143, 993, 995, 587, 465, 1723, 111,
+        135, 139, 445, 993, 995, 5060, 5061, 6000, 6379, 27017, 5432, 9200, 11211, 389, 636, 88,
+        464, 593, 873, 990, 1433, 1521, 3306, 3389, 5900, 7070, 8000, 8008, 8009, 8081, 8088, 8181,
+        8888, 9090, 10000, 1080, 1194, 54328, 49152, 49153, 49154, 49155, 49156, 49157,
+    ];
+    // Dedupe preserving order.
+    let mut seen = std::collections::HashSet::new();
+    let mut out: Vec<u16> = ALL.iter().copied().filter(|p| seen.insert(*p)).collect();
+    out.truncate(n.clamp(1, ALL.len()));
+    out
+}

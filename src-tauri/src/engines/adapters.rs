@@ -511,17 +511,27 @@ impl Engine for NmapScan {
         }
         // Safety: TCP connect scan only (-sT), service/version (-sV).
         // No -A (aggressive), no vuln scripts, no UDP by default.
+        // Bounded timing: without these, -sV against hundreds of dead
+        // hosts runs to the tool timeout and yields truncated XML (which
+        // the parser then reads as zero hosts). --max-retries 1 plus a
+        // per-host timeout plus --max-parallelism keep batches honest.
         let mut args = vec![
             "-sT".to_string(),
             "-sV".to_string(),
             "--open".to_string(),
+            "--top-ports".to_string(),
+            get_u64(input, "top_ports", 100).clamp(10, 1000).to_string(),
             "-oX".to_string(),
             "-".to_string(),
             "--host-timeout".to_string(),
             format!(
                 "{}s",
-                get_u64(input, "host_timeout_secs", 60).clamp(10, 600)
+                get_u64(input, "host_timeout_secs", 45).clamp(10, 300)
             ),
+            "--max-retries".to_string(),
+            "1".to_string(),
+            "--max-parallelism".to_string(),
+            get_u64(input, "parallelism", 32).clamp(1, 128).to_string(),
         ];
         let ports = input.get("ports").and_then(|v| v.as_str()).unwrap_or("");
         if !ports.trim().is_empty() {
@@ -534,13 +544,25 @@ impl Engine for NmapScan {
             validate_nmap_target(t)?;
             args.push(t.clone());
         }
+        let total_targets = targets.len();
         let (out, stdout) = exec("nmap", detection, args, None, ctx, cancel).await?;
         let observations = parse_nmap_xml(&stdout);
+        let mut notes = Vec::new();
+        if stdout.contains("</nmaprun>") && observations.is_empty() {
+            notes.push(format!(
+                "nmap completed for {total_targets} target(s) with no open ports reported"
+            ));
+        } else if !stdout.contains("</nmaprun>") {
+            notes.push(format!(
+                "nmap output was incomplete (no closing tag; timed out or killed?) — {} observation(s) recovered from partial output across {total_targets} target(s)",
+                observations.len()
+            ));
+        }
         Ok(EngineRunOutput {
             observations,
             findings: Vec::new(),
             record: Some(out.record),
-            notes: Vec::new(),
+            notes,
         })
     }
 }
@@ -591,9 +613,11 @@ fn parse_nmap_xml(xml: &str) -> Vec<NormalizedObservation> {
     let mut out = Vec::new();
     // Split per <host ...> ... </host>
     for host_block in xml.split("<host").skip(1) {
-        let Some(end) = host_block.find("</host>") else {
-            continue;
-        };
+        // Tolerate truncated output: fall back to the next host boundary.
+        let end = host_block
+            .find("</host>")
+            .or_else(|| host_block.find("<host"))
+            .unwrap_or(host_block.len());
         let block = &host_block[..end];
         // Addresses.
         let mut ips: Vec<String> = Vec::new();
@@ -624,9 +648,10 @@ fn parse_nmap_xml(xml: &str) -> Vec<NormalizedObservation> {
         ));
         // Ports.
         for port_block in block.split("<port ").skip(1) {
-            let Some(pend) = port_block.find("</port>") else {
-                continue;
-            };
+            let pend = port_block
+                .find("</port>")
+                .or_else(|| port_block.find("<port "))
+                .unwrap_or(port_block.len());
             let pblock = &port_block[..pend];
             let portid = extract_attr(pblock, "portid=\"").unwrap_or_default();
             let protocol = extract_attr(pblock, "protocol=\"").unwrap_or_else(|| "tcp".into());
@@ -707,14 +732,27 @@ impl Engine for KatanaCrawl {
         if urls.is_empty() {
             return Ok(EngineRunOutput::default());
         }
-        let depth = get_u64(input, "depth", 2).clamp(1, 5).to_string();
+        let depth = get_u64(input, "depth", 2).clamp(1, 3).to_string();
+        let crawl_timeout = get_u64(input, "timeout_secs", 10).clamp(3, 30).to_string();
+        let max_pages = get_u64(input, "max_pages", 300).clamp(10, 2000).to_string();
         let args = vec![
             "-silent".to_string(),
             "-d".to_string(),
             depth,
+            "-c".to_string(),
+            max_pages,
             "-jc".to_string(), // parse JS for endpoints
             "-kf".to_string(),
             "all".to_string(),
+            // Bounded politeness: per-request timeout + small concurrency.
+            // Without -c (max crawl duration) katana runs until its
+            // internal queue drains, which on hundreds of seeds is hours.
+            "-timeout".to_string(),
+            crawl_timeout,
+            "-retry".to_string(),
+            "1".to_string(),
+            "-concurrency".to_string(),
+            "5".to_string(),
             // GET-only: katana crawls with GET by default for discovery.
         ];
         // Seeds via -u flags (argv), one per URL.
@@ -724,19 +762,35 @@ impl Engine for KatanaCrawl {
             argv.push(u.clone());
         }
         let (out, stdout) = exec("katana", detection, argv, None, ctx, cancel).await?;
+        let cap = get_u64(input, "max_pages", 300).clamp(10, 2000) as usize;
         let mut observations = Vec::new();
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut truncated = false;
         for line in stdout.lines() {
             let url = line.trim();
             if url.is_empty() || !(url.starts_with("http://") || url.starts_with("https://")) {
                 continue;
             }
+            if !seen.insert(url.to_string()) {
+                continue;
+            }
+            if observations.len() >= cap {
+                truncated = true;
+                break;
+            }
             observations.push(obs("url", url, "katana", json!({})));
+        }
+        let mut notes = Vec::new();
+        if truncated {
+            notes.push(format!(
+                "katana output capped at {cap} URL(s); raise crawl_max_pages in the scan profile for deeper crawls"
+            ));
         }
         Ok(EngineRunOutput {
             observations,
             findings: Vec::new(),
             record: Some(out.record),
-            notes: Vec::new(),
+            notes,
         })
     }
 }
@@ -890,8 +944,14 @@ impl Engine for NucleiChecks {
             f.confidence = "medium".to_string();
             findings.push(f);
         }
+        // One observation per checked URL so "ran clean" is
+        // distinguishable from "never ran" in stage summaries.
+        let observations: Vec<NormalizedObservation> = urls
+            .iter()
+            .map(|u| obs("web_application", u, "nuclei", json!({ "checked": true })))
+            .collect();
         Ok(EngineRunOutput {
-            observations: Vec::new(),
+            observations,
             findings,
             record: Some(out.record),
             notes: vec!["Nuclei ran with an allow-listed, non-intrusive template set; results are unverified scanner output until you confirm them.".into()],

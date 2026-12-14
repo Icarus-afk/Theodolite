@@ -37,6 +37,7 @@ pub async fn collect_technologies(pool: &SqlitePool, project_id: &str) -> Vec<Te
     .unwrap_or_default();
 
     let mut by_slug: HashMap<String, Technology> = HashMap::new();
+    let mut asset_counts: HashMap<String, usize> = HashMap::new();
     for (_asset_value, meta_raw) in rows {
         let Ok(meta) = serde_json::from_str::<Value>(&meta_raw) else {
             continue;
@@ -48,6 +49,7 @@ pub async fn collect_technologies(pool: &SqlitePool, project_id: &str) -> Vec<Te
             let Ok(t) = serde_json::from_value::<Technology>(item.clone()) else {
                 continue;
             };
+            *asset_counts.entry(t.slug.clone()).or_insert(0) += 1;
             match by_slug.get_mut(&t.slug) {
                 Some(existing) => {
                     if existing.version.is_none() && t.version.is_some() {
@@ -67,8 +69,37 @@ pub async fn collect_technologies(pool: &SqlitePool, project_id: &str) -> Vec<Te
         }
     }
     let mut out: Vec<Technology> = by_slug.into_values().collect();
+    for t in out.iter_mut() {
+        t.asset_count = asset_counts.get(&t.slug).copied().unwrap_or(0);
+        // CVE findings linked to assets carrying this tech (best effort).
+        let n: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM findings f JOIN assets a ON a.id = f.asset_id              WHERE a.project_id = ? AND f.category = 'cve_intelligence'              AND EXISTS (SELECT 1 FROM assets a2 WHERE a2.id = a.id AND a2.metadata LIKE ?)",
+        )
+        .bind(project_id)
+        .bind(format!("%\"{}\"%", t.slug.replace('"', "")))
+        .fetch_one(pool)
+        .await
+        .unwrap_or(0);
+        t.finding_count = n.max(0) as usize;
+    }
     out.sort_by(|a, b| a.name.cmp(&b.name));
     out
+}
+
+/// Last lookup availability cache (osv/nvd reachable?) for honest badges
+/// before any lookup runs this session.
+pub async fn last_lookup_status(pool: &SqlitePool, project_id: &str) -> Option<(bool, bool)> {
+    match get_setting(pool, &cache_key(project_id)).await {
+        Ok(Some(v)) => Some((
+            v.get("osv_available")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false),
+            v.get("nvd_available")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false),
+        )),
+        _ => None,
+    }
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]

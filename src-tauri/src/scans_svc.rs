@@ -38,7 +38,8 @@ pub fn builtin_profiles() -> Vec<(String, Value)> {
                 "label": "Standard Domain Assessment",
                 "stages": ["subdomain_passive", "dns_resolve", "http_probe", "web_checks", "tls_inspect", "port_scan"],
                 "concurrency": 6, "rate_limit_per_sec": 8, "timeout_secs": 25,
-                "request_budget": 5000
+                "request_budget": 5000,
+                "port_top": 100, "port_batch": 50
             }),
         ),
         (
@@ -47,7 +48,9 @@ pub fn builtin_profiles() -> Vec<(String, Value)> {
                 "label": "Full Authorized Assessment",
                 "stages": ["subdomain_passive", "dns_resolve", "http_probe", "web_checks", "tls_inspect", "port_scan", "crawl", "template_checks"],
                 "concurrency": 6, "rate_limit_per_sec": 8, "timeout_secs": 25,
-                "request_budget": 20000
+                "request_budget": 20000,
+                "crawl_max_pages": 300, "crawl_max_depth": 2,
+                "port_top": 100, "port_batch": 50
             }),
         ),
         (

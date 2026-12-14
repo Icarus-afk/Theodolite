@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { listen } from "@tauri-apps/api/event";
-import { ChevronDown, ChevronUp, CircleAlert, Eye, Loader2, Play, Radar, Sparkles, Square } from "lucide-react";
+import { ChevronDown, ChevronRight, Loader2, Play, Radar, Square } from "lucide-react";
 
 import { useApp } from "@/context/AppContext";
 import { useToast } from "@/context/ToastContext";
@@ -25,7 +25,7 @@ import { EmptyState, ErrorState, LoadingState } from "@/components/patterns/stat
 import { StartScanDialog } from "@/components/dialogs/StartScanDialog";
 import { ScanLogTail } from "@/components/patterns/ScanLogTail";
 import { SCAN_STATUS_LABELS } from "@/components/labels";
-import { formatDateTime, relativeTime } from "@/lib/utils";
+import { cn, formatDateTime, relativeTime } from "@/lib/utils";
 
 const STAGE_LABELS: Record<string, string> = {
   subdomain_passive: "Passive subdomains",
@@ -48,11 +48,14 @@ export function DiscoveryPage() {
   );
   const [searchParams] = useSearchParams();
   const [projectId, setProjectId] = useState(() => searchParams.get("project") ?? "");
+  // Deep-linked project wins once; global context otherwise.
+  useEffect(() => { const dp = searchParams.get("project"); if (dp) app.setActiveProjectId(dp); // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
   const [startOpen, setStartOpen] = useState(false);
   const [expandedScan, setExpandedScan] = useState<string | null>(null);
   const [stagesByScan, setStagesByScan] = useState<Record<string, ScanStage[]>>({});
 
-  const effectiveProjectId = projectId || activeProjects[0]?.id || "";
+  const effectiveProjectId = projectId || app.activeProject?.id || "";
   const project = app.projects.find((p) => p.id === effectiveProjectId);
 
   const { data, error, loading, refetch } = useAsync(
@@ -198,7 +201,7 @@ export function DiscoveryPage() {
             <ProjectPicker
               projects={activeProjects}
               value={effectiveProjectId}
-              onChange={setProjectId}
+              onChange={(id) => { setProjectId(id); app.setActiveProjectId(id); }}
             />
             <Button
               size="sm"
@@ -235,11 +238,15 @@ export function DiscoveryPage() {
           }
         />
       ) : (
-        <div className="space-y-4">
-          <DiscoveryStatCards scans={scans} />
-          <div className="grid gap-3 xl:grid-cols-2">
-            {scans.map((scan) => (
-              <ScanCard
+        <div className="space-y-3">
+          <p className="text-xs text-muted-foreground" role="status">
+            {scans.length} run(s) · {scans.reduce((a, s) => a + num(s.summary.observations), 0).toLocaleString()} observations ·{" "}
+            {scans.reduce((a, s) => a + num(s.summary.findings), 0).toLocaleString()} findings
+            {hasActiveScan ? " · a scan is running" : ""}
+          </p>
+          <div className="panel overflow-hidden">
+            {scans.map((scan, i) => (
+              <ScanRow
                 key={scan.id}
                 scan={scan}
                 expanded={expandedScan === scan.id}
@@ -248,6 +255,7 @@ export function DiscoveryPage() {
                 isActive={isActive(scan.status)}
                 stages={stagesByScan[scan.id]}
                 profileId={profileId}
+                last={i === scans.length - 1}
               />
             ))}
           </div>
@@ -275,39 +283,7 @@ function num(v: unknown): number {
   return typeof v === "number" ? v : 0;
 }
 
-function DiscoveryStatCards({ scans }: { scans: Scan[] }) {
-  const active = scans.filter((s) =>
-    ["running", "queued", "cancelling", "awaiting_confirmation"].includes(s.status),
-  ).length;
-  const observations = scans.reduce((a, s) => a + num(s.summary.observations), 0);
-  const findings = scans.reduce((a, s) => a + num(s.summary.findings), 0);
-  const newFindings = scans.reduce(
-    (a, s) => a + num(s.summary.newFindings ?? s.summary.new_findings),
-    0,
-  );
-  const failed = scans.filter(
-    (s) => s.status === "failed" || s.status === "completed_with_errors",
-  ).length;
-  const cards = [
-    { label: "Scans run", value: scans.length, hint: active > 0 ? `${active} active now` : "no active scans" },
-    { label: "Observations", value: observations, hint: "across listed scans" },
-    { label: "Findings", value: findings, hint: `${newFindings} new in these scans` },
-    { label: "Need attention", value: failed, hint: failed > 0 ? "failed or partial runs" : "all runs clean" },
-  ];
-  return (
-    <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4" aria-label="Discovery summary">
-      {cards.map((c) => (
-        <div key={c.label} className="rounded-lg border bg-card px-4 py-3">
-          <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">{c.label}</p>
-          <p className="mt-1 text-2xl font-semibold tracking-tight">{c.value}</p>
-          <p className="mt-0.5 text-xs text-muted-foreground">{c.hint}</p>
-        </div>
-      ))}
-    </div>
-  );
-}
-
-function ScanCard({
+function ScanRow({
   scan,
   expanded,
   onToggle,
@@ -315,6 +291,7 @@ function ScanCard({
   isActive,
   stages,
   profileId,
+  last,
 }: {
   scan: Scan;
   expanded: boolean;
@@ -323,99 +300,87 @@ function ScanCard({
   isActive: boolean;
   stages?: ScanStage[];
   profileId?: string;
+  last: boolean;
 }) {
-  const statusVariant =
-    scan.status === "completed"
-      ? "success"
-      : scan.status === "failed" || scan.status === "completed_with_errors"
-        ? "destructive"
-        : scan.status === "cancelled"
-          ? "secondary"
-          : "outline";
-  const accent =
-    scan.status === "completed"
-      ? "border-l-emerald-500"
-      : scan.status === "failed" || scan.status === "completed_with_errors"
-        ? "border-l-destructive"
-        : isActive
-          ? "border-l-primary"
-          : "border-l-border";
+  const name = String(scan.profileSnapshot.label ?? scan.profileSnapshot.name ?? "Scan");
   const stageKeys = Array.isArray(scan.summary.stages)
     ? (scan.summary.stages as string[])
     : [];
-  const doneStages = stages
-    ? stages.filter((s) => s.status === "completed" || s.status === "completed_with_errors").length
-    : null;
+  const obs = num(scan.summary.observations);
+  const finds = num(scan.summary.findings);
+  const newFinds = num(scan.summary.newFindings ?? scan.summary.new_findings);
+  const statusDot =
+    scan.status === "completed"
+      ? "bg-emerald-500"
+      : scan.status === "failed" || scan.status === "completed_with_errors"
+        ? "bg-destructive"
+        : scan.status === "cancelled"
+          ? "bg-muted-foreground"
+          : "bg-amber-500";
   return (
-    <article
-      className={`rounded-lg border border-l-4 bg-card ${accent} ${expanded ? "xl:col-span-2" : ""}`}
-      aria-label={`Scan ${String(scan.profileSnapshot.label ?? scan.profileSnapshot.name ?? "Scan")}`}
-    >
-      <div className="flex flex-wrap items-center gap-2 px-4 py-3">
-        <Badge variant={statusVariant}>
-          {SCAN_STATUS_LABELS[scan.status] ?? scan.status}
-        </Badge>
-        <span className="text-sm font-semibold">
-          {String(scan.profileSnapshot.label ?? scan.profileSnapshot.name ?? "Scan")}
-        </span>
+    <div className={last ? "" : "border-b border-border/60"}>
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 px-4 py-3">
+        <span className={cn("h-2 w-2 shrink-0 rounded-full", statusDot)} aria-hidden />
+        <span className="sr-only">{SCAN_STATUS_LABELS[scan.status] ?? scan.status}</span>
+        <button
+          type="button"
+          className="flex min-w-0 items-center gap-1.5 text-left"
+          onClick={onToggle}
+          aria-expanded={expanded}
+          aria-label={`${expanded ? "Hide" : "Show"} stages and log for ${name}`}
+        >
+          {expanded ? (
+            <ChevronDown className="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden />
+          ) : (
+            <ChevronRight className="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden />
+          )}
+          <span className="truncate text-sm font-medium">{name}</span>
+          <Badge variant="secondary" className="shrink-0 text-[11px]">
+            {SCAN_STATUS_LABELS[scan.status] ?? scan.status}
+          </Badge>
+        </button>
         <span className="font-mono text-xs text-muted-foreground">
           corr {scan.correlationId.slice(0, 8)}…
         </span>
         {scan.scopeRevision != null ? (
-          <Badge variant="outline">scope r{scan.scopeRevision}</Badge>
+          <span className="text-xs text-muted-foreground">scope r{scan.scopeRevision}</span>
         ) : null}
-        <span className="ml-auto text-xs text-muted-foreground">
+        <span className="text-xs text-muted-foreground">
           {formatDateTime(scan.startedAt ?? scan.createdAt)}
           {isActive && scan.startedAt
-            ? <> · running {elapsedLabel(scan.startedAt)} </>
-            : <> · {relativeTime(scan.createdAt)} </>}
+            ? <> · running {elapsedLabel(scan.startedAt)}</>
+            : <> · {relativeTime(scan.createdAt)}</>}
+        </span>
+        <span className="ml-auto flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
+          <span><strong className="font-semibold text-foreground">{obs.toLocaleString()}</strong> obs</span>
+          <span><strong className="font-semibold text-foreground">{finds.toLocaleString()}</strong> findings</span>
+          {newFinds > 0 ? (
+            <span className="text-emerald-600 dark:text-emerald-400"><strong>{newFinds}</strong> new</span>
+          ) : null}
         </span>
         {scan.status === "cancelling" ? (
           <span className="flex items-center gap-1.5 text-xs text-muted-foreground" role="status">
             <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden /> Cancelling…
           </span>
         ) : ["running", "queued", "awaiting_confirmation"].includes(scan.status) ? (
-          <Button variant="destructive" size="sm" onClick={onCancel}>
-            <Square className="h-3.5 w-3.5" /> Cancel
+          <Button variant="destructive" size="sm" className="h-7 px-2 text-xs" onClick={onCancel}>
+            <Square className="h-3 w-3" /> Cancel
           </Button>
         ) : null}
-        <Button variant="ghost" size="sm" onClick={onToggle} aria-expanded={expanded}>
-          {expanded ? <ChevronUp className="h-3.5 w-3.5" aria-hidden /> : <ChevronDown className="h-3.5 w-3.5" aria-hidden />}
-          {expanded ? "Hide" : "Stages & log"}
-        </Button>
-      </div>
-
-      <div className="grid grid-cols-3 gap-2 border-t px-4 py-3">
-        <ScanStat label="Observations" value={scan.summary.observations} icon={<Eye className="h-3.5 w-3.5" aria-hidden />} />
-        <ScanStat label="Findings" value={scan.summary.findings} icon={<CircleAlert className="h-3.5 w-3.5" aria-hidden />} />
-        <ScanStat
-          label="New findings"
-          value={scan.summary.newFindings ?? scan.summary.new_findings}
-          icon={<Sparkles className="h-3.5 w-3.5" aria-hidden />}
-        />
       </div>
 
       {stageKeys.length > 0 ? (
-        <div className="border-t px-4 py-2.5">
-          <StageProgressBar
-            stageKeys={stageKeys}
-            stages={stages}
-            scanStatus={scan.status}
-          />
-          {doneStages !== null ? (
-            <p className="mt-1.5 text-xs text-muted-foreground">
-              {doneStages} of {stageKeys.length} stages complete
-            </p>
-          ) : null}
+        <div className="px-4 pb-3 pl-11">
+          <StageDots stageKeys={stageKeys} stages={stages} scanStatus={scan.status} />
         </div>
       ) : null}
 
       {scan.errorDetails ? (
-        <p className="border-t px-4 py-2 text-xs text-destructive" role="alert">{scan.errorDetails}</p>
+        <p className="border-t border-border/60 px-4 py-2 text-xs text-destructive" role="alert">{scan.errorDetails}</p>
       ) : null}
 
       {expanded ? (
-        <div className="space-y-3 border-t px-4 py-3">
+        <div className="space-y-3 border-t border-border/60 bg-muted/20 px-4 py-3">
           {!stages ? (
             <LoadingState label="Loading stages…" />
           ) : stages.length === 0 ? (
@@ -455,30 +420,11 @@ function ScanCard({
           {profileId ? <ScanLogTail profileId={profileId} scanId={scan.id} /> : null}
         </div>
       ) : null}
-    </article>
-  );
-}
-
-function ScanStat({
-  label,
-  value,
-  icon,
-}: {
-  label: string;
-  value: unknown;
-  icon: React.ReactNode;
-}) {
-  return (
-    <div className="rounded-md bg-muted/50 px-3 py-2">
-      <p className="flex items-center gap-1.5 text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
-        {icon} {label}
-      </p>
-      <p className="mt-0.5 text-lg font-semibold leading-tight">{String(value ?? 0)}</p>
     </div>
   );
 }
 
-function StageProgressBar({
+function StageDots({
   stageKeys,
   stages,
   scanStatus,
@@ -493,33 +439,35 @@ function StageProgressBar({
     return st === "completed" || st === "completed_with_errors" || st === "failed" || st === "skipped" || st === "cancelled";
   }).length;
   const runningKey = stageKeys.find((k) => byKey.get(k) === "running");
-  const pct = stageKeys.length ? Math.round((done / stageKeys.length) * 100) : 0;
   return (
-    <div>
-      <div
-        className="h-2 overflow-hidden rounded-full bg-muted"
-        role="progressbar"
-        aria-valuenow={pct}
-        aria-valuemin={0}
-        aria-valuemax={100}
-        aria-label="Scan stage progress"
-      >
-        <div
-          className={
-            scanStatus === "failed" || scanStatus === "completed_with_errors"
-              ? "h-full rounded-full bg-destructive transition-all"
-              : "h-full rounded-full bg-primary transition-all"
-          }
-          style={{ width: `${pct}%` }}
-        />
-      </div>
-      <p className="mt-1.5 truncate text-xs text-muted-foreground">
+    <div className="flex flex-wrap items-center gap-1.5" aria-label="Scan stages">
+      {stageKeys.map((k) => {
+        const st = byKey.get(k) ?? (scanStatus === "completed" ? "completed" : "queued");
+        const dot =
+          st === "completed" || st === "completed_with_errors"
+            ? "bg-emerald-500"
+            : st === "failed"
+              ? "bg-destructive"
+              : st === "running"
+                ? "bg-amber-500 animate-pulse"
+                : st === "cancelled" || st === "skipped"
+                  ? "bg-muted-foreground/50"
+                  : "bg-muted-foreground/30";
+        return (
+          <span
+            key={k}
+            className={cn("h-2 w-2 rounded-full", dot)}
+            title={`${STAGE_LABELS[k] ?? k}: ${st.replace(/_/g, " ")}`}
+          />
+        );
+      })}
+      <span className="ml-1 text-[11px] text-muted-foreground">
         {runningKey
-          ? `Running: ${STAGE_LABELS[runningKey] ?? runningKey}`
+          ? `Running ${STAGE_LABELS[runningKey] ?? runningKey}`
           : scanStatus === "completed"
-            ? "All stages complete"
-            : `${done} of ${stageKeys.length} stages done`}
-      </p>
+            ? "Complete"
+            : `${done}/${stageKeys.length} stages`}
+      </span>
     </div>
   );
 }

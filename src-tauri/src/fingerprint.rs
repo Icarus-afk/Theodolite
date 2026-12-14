@@ -38,6 +38,12 @@ pub struct Technology {
     pub confidence: u8,
     /// Human-readable evidence strings.
     pub evidence: Vec<String>,
+    /// Assets carrying this technology (enriched by collect_technologies).
+    #[serde(default)]
+    pub asset_count: usize,
+    /// CVE findings linked to assets carrying this technology.
+    #[serde(default)]
+    pub finding_count: usize,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -69,6 +75,8 @@ fn tech(
         package: package.map(|s| s.to_string()),
         confidence,
         evidence,
+        asset_count: 0,
+        finding_count: 0,
     }
 }
 

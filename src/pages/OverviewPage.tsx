@@ -24,6 +24,8 @@ import { CreateProjectDialog } from "@/components/dialogs/CreateProjectDialog";
 import { SCAN_STATUS_LABELS } from "@/components/labels";
 import { formatDateTime, relativeTime } from "@/lib/utils";
 import { Meter, SeverityDonut } from "@/components/patterns/charts";
+import { SeverityBadge } from "@/components/patterns/SeverityBadge";
+import { FindingPreviewModal } from "@/components/patterns/FindingPreviewModal";
 
 const SEVERITY_ORDER = ["critical", "high", "medium", "low", "informational"] as const;
 
@@ -40,7 +42,9 @@ export function OverviewPage() {
     [app.projects],
   );
   const selectedProjectId =
-    projectFilter === "__all__" ? null : projectFilter;
+    projectFilter === "__all__"
+      ? (app.activeProject?.id ?? null)
+      : projectFilter;
 
   const { data, error, loading, refetch } = useAsync(
     async () => {
@@ -50,7 +54,35 @@ export function OverviewPage() {
     [profileId, selectedProjectId],
   );
 
-  useScanLiveRefresh(() => refetch(), false);
+  const queueReq = useAsync(
+    async () => {
+      if (!profileId) return null;
+      // Critical+high still-new findings (service orders severity first).
+      const [crit, high] = await Promise.all([
+        api.listFindings(profileId, {
+          projectId: selectedProjectId,
+          severity: "critical",
+          status: "new",
+          limit: 10,
+          offset: 0,
+        }),
+        api.listFindings(profileId, {
+          projectId: selectedProjectId,
+          severity: "high",
+          status: "new",
+          limit: 10,
+          offset: 0,
+        }),
+      ]);
+      return [...crit[0], ...high[0]];
+    },
+    [profileId, selectedProjectId],
+  );
+
+  useScanLiveRefresh(async () => {
+    await Promise.all([refetch(), queueReq.refetch()]);
+  }, false);
+  const [previewId, setPreviewId] = useState<string | null>(null);
 
   const counts = data?.counts;
 
@@ -160,6 +192,53 @@ export function OverviewPage() {
             />
           </div>
 
+          <Card className="mt-4 border-l-4 border-l-destructive/60">
+            <CardHeader className="flex flex-row items-start justify-between gap-2">
+              <div>
+                <CardTitle className="text-base">Needs attention</CardTitle>
+                <CardDescription>
+                  New critical/high findings awaiting triage — click to review without leaving Overview.
+                </CardDescription>
+              </div>
+              <Link to="/vulnerabilities" className="shrink-0 text-sm font-medium text-primary hover:underline">
+                Open triage queue
+              </Link>
+            </CardHeader>
+            <CardContent>
+              {queueReq.data && queueReq.data.length > 0 ? (
+                <ul className="space-y-1.5">
+                  {queueReq.data.slice(0, 8).map((f) => (
+                    <li key={f.id}>
+                      <button
+                        type="button"
+                        className="flex w-full flex-wrap items-center gap-2 rounded-md border px-3 py-2 text-left text-sm hover:bg-accent"
+                        onClick={() => setPreviewId(f.id)}
+                      >
+                        <SeverityBadge severity={f.severity} />
+                        <span className="min-w-0 flex-1 truncate font-medium">{f.title}</span>
+                        <span className="hidden max-w-56 truncate font-mono text-xs text-muted-foreground sm:block">{f.location ?? ""}</span>
+                        <span className="text-xs text-muted-foreground">{relativeTime(f.lastDetectedAt)}</span>
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              ) : queueReq.loading ? (
+                <p className="text-sm text-muted-foreground">Loading attention queue…</p>
+              ) : (
+                <p className="text-sm text-muted-foreground">
+                  No new critical/high findings. New scanner output lands here for triage.
+                </p>
+              )}
+              {counts && counts.failedScanCount > 0 ? (
+                <p className="mt-3 flex flex-wrap items-center gap-2 text-xs text-destructive">
+                  <AlertTriangle className="h-3.5 w-3.5" aria-hidden />
+                  {counts.failedScanCount} scan(s) failed or completed with errors.{" "}
+                  <Link to="/discovery" className="font-medium underline hover:no-underline">Review in Discovery</Link>
+                </p>
+              ) : null}
+            </CardContent>
+          </Card>
+
           <div className="mt-4 grid gap-4 lg:grid-cols-2">
             <Card>
               <CardHeader>
@@ -234,7 +313,7 @@ export function OverviewPage() {
                       >
                         <span className="min-w-0">
                           <Link
-                            to={`/projects/${scan.projectId}`}
+                            to={`/discovery?project=${encodeURIComponent(scan.projectId)}&scan=${encodeURIComponent(scan.id)}`}
                             className="font-medium hover:underline"
                           >
                             {scan.projectName}
@@ -312,6 +391,13 @@ export function OverviewPage() {
           </div>
         </>
       )}
+
+      <FindingPreviewModal
+        findingId={previewId}
+        open={previewId !== null}
+        onOpenChange={(o) => { if (!o) setPreviewId(null); }}
+        onChanged={() => { void refetch(); void queueReq.refetch(); }}
+      />
 
       {profileId ? (
         <>

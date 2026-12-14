@@ -149,8 +149,8 @@ export function ToolsPage() {
           }
         />
       ) : (
-        <div className="space-y-5">
-          <div className="rounded-lg border bg-card">
+        <div className="space-y-4">
+          <div className="panel">
             <Table>
               <TableHeader>
                 <TableRow>
@@ -263,7 +263,7 @@ export function ToolsPage() {
                   No tool executions recorded yet. Runs appear here with sanitized argv and exit codes.
                 </p>
               ) : (
-                <div className="rounded-lg border bg-card">
+                <div className="panel">
                   <Table>
                     <TableHeader>
                       <TableRow>

@@ -260,7 +260,7 @@ export function ProjectDetailPage() {
           <TabsTrigger value="history">Scope history</TabsTrigger>
         </TabsList>
 
-        <TabsContent value="scope" className="mt-4 space-y-5">
+        <TabsContent value="scope" className="mt-4 space-y-4">
           <section aria-labelledby="effective-scope-heading">
             <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
               <h2 id="effective-scope-heading" className="text-base font-semibold">
@@ -303,7 +303,7 @@ export function ProjectDetailPage() {
                 }
               />
             ) : (
-              <div className="rounded-lg border bg-card">
+              <div className="panel">
                 <Table>
                   <TableHeader>
                     <TableRow>
@@ -406,7 +406,7 @@ export function ProjectDetailPage() {
 
             {preview ? (
               <div
-                className="mt-3 flex flex-wrap items-center gap-3 rounded-md border bg-card px-3 py-2.5"
+                className="mt-3 flex flex-wrap items-center gap-3 panel px-3 py-2.5"
                 role="status"
                 aria-live="polite"
               >
@@ -426,7 +426,7 @@ export function ProjectDetailPage() {
         </TabsContent>
 
         <TabsContent value="overview" className="mt-4 space-y-4">
-          <div className="rounded-lg border bg-card p-5">
+          <div className="panel p-5">
             <h2 className="text-base font-semibold">About this project</h2>
             <dl className="mt-3 grid gap-3 text-sm sm:grid-cols-2">
               <div>
@@ -498,7 +498,7 @@ export function ProjectDetailPage() {
             />
           </div>
           {overviewReq.data && overviewReq.data.recentScans.length > 0 ? (
-            <div className="rounded-lg border bg-card px-4 py-3">
+            <div className="panel px-4 py-3">
               <h3 className="mb-2 text-sm font-semibold">Recent scans for this project</h3>
               <ul className="space-y-1.5 text-sm">
                 {overviewReq.data.recentScans.slice(0, 5).map((s) => (
@@ -532,7 +532,7 @@ export function ProjectDetailPage() {
           ) : (
             <div className="space-y-3">
               {revisions.map((rev) => (
-                <div key={rev.id} className="rounded-lg border bg-card px-4 py-3">
+                <div key={rev.id} className="panel px-4 py-3">
                   <div className="flex flex-wrap items-center gap-2">
                     <Badge variant="secondary">Revision {rev.revision}</Badge>
                     <span className="text-xs text-muted-foreground">
@@ -631,7 +631,7 @@ function ProjectStatCard({
   linkLabel: string;
 }) {
   return (
-    <div className="rounded-lg border bg-card p-4">
+    <div className="panel p-4">
       <div className="flex items-center justify-between gap-2">
         <h3 className="text-sm font-semibold">{title}</h3>
         <span className="text-2xl font-semibold tracking-tight">
