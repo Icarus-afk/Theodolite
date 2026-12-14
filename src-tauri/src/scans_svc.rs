@@ -29,7 +29,7 @@ pub fn builtin_profiles() -> Vec<(String, Value)> {
                 "label": "Quick Web Assessment",
                 "stages": ["dns_resolve", "http_probe", "web_checks", "tls_inspect"],
                 "concurrency": 4, "rate_limit_per_sec": 5, "timeout_secs": 20,
-                "request_budget": 500
+                "request_budget": 20000
             }),
         ),
         (
@@ -38,7 +38,7 @@ pub fn builtin_profiles() -> Vec<(String, Value)> {
                 "label": "Standard Domain Assessment",
                 "stages": ["subdomain_passive", "dns_resolve", "http_probe", "web_checks", "tls_inspect", "port_scan"],
                 "concurrency": 6, "rate_limit_per_sec": 8, "timeout_secs": 25,
-                "request_budget": 5000,
+                "request_budget": 60000,
                 "port_top": 100, "port_batch": 50
             }),
         ),
@@ -48,7 +48,7 @@ pub fn builtin_profiles() -> Vec<(String, Value)> {
                 "label": "Full Authorized Assessment",
                 "stages": ["subdomain_passive", "dns_resolve", "http_probe", "web_checks", "tls_inspect", "port_scan", "crawl", "template_checks"],
                 "concurrency": 6, "rate_limit_per_sec": 8, "timeout_secs": 25,
-                "request_budget": 20000,
+                "request_budget": 120000,
                 "crawl_max_pages": 300, "crawl_max_depth": 2,
                 "port_top": 100, "port_batch": 50
             }),
@@ -59,7 +59,7 @@ pub fn builtin_profiles() -> Vec<(String, Value)> {
                 "label": "Deep Assessment (opt-in, slower)",
                 "stages": ["subdomain_passive", "dns_resolve", "http_probe", "web_checks", "tls_inspect", "port_scan", "crawl", "template_checks", "content_discovery", "waf_check", "dast_passive"],
                 "concurrency": 12, "rate_limit_per_sec": 15, "timeout_secs": 25,
-                "request_budget": 60000,
+                "request_budget": 250000,
                 "tool_timeout_secs": 600,
                 "crawl_max_pages": 500, "crawl_max_depth": 3, "crawl_max_duration_secs": 300,
                 "port_top": 200, "port_batch": 50,
@@ -74,7 +74,7 @@ pub fn builtin_profiles() -> Vec<(String, Value)> {
                 "label": "Custom Assessment",
                 "stages": ["dns_resolve", "http_probe"],
                 "concurrency": 4, "rate_limit_per_sec": 5, "timeout_secs": 20,
-                "request_budget": 1000
+                "request_budget": 20000
             }),
         ),
     ]
@@ -195,6 +195,21 @@ pub async fn ensure_builtin_profiles(pool: &SqlitePool) -> AppResult<()> {
                     for (k, v) in fresh {
                         if !base.contains_key(k) {
                             base.insert(k.clone(), v.clone());
+                            changed = true;
+                        }
+                    }
+                    // Stale-budget upgrade: request_budget was dead config
+                    // (never counted) until recently, so stored values
+                    // (500/1000/5000/20000) are far below real per-stage
+                    // work at scale. Bump known-stale values to the fresh
+                    // default; deliberate larger custom values are kept.
+                    const STALE_BUDGETS: &[u64] = &[500, 1000, 5000];
+                    if let (Some(cur), Some(fresh_budget)) = (
+                        base.get("request_budget").and_then(|v| v.as_u64()),
+                        fresh.get("request_budget").and_then(|v| v.as_u64()),
+                    ) {
+                        if STALE_BUDGETS.contains(&cur) && fresh_budget > cur {
+                            base.insert("request_budget".into(), serde_json::json!(fresh_budget));
                             changed = true;
                         }
                     }

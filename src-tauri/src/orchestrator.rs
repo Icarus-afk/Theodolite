@@ -435,10 +435,12 @@ async fn run_scan_inner(
             continue;
         }
         // Request-budget gate (profile request_budget; 0 = unlimited).
+        // Checked only — charging happens after each stage from its real
+        // observation count (see below). The previous implementation
+        // charged the full inventory size at every boundary, compounding
+        // quadratically and skipping most stages on large projects.
         {
-            let approx =
-                (inventory_hosts.len() + inventory_urls.len() + inventory_ips.len()) as u64;
-            if !budget.charge(approx.max(1)) || budget.exhausted() {
+            if budget.exhausted() {
                 let m = format!(
                     "request budget exhausted (used {}, limit {}); stage skipped",
                     budget.used(),
@@ -486,6 +488,10 @@ async fn run_scan_inner(
                 } else {
                     "completed"
                 };
+                // Charge actual work (observations produced + findings).
+                // http_probe's 2-schemes-per-host probing is already
+                // reflected in its observation count.
+                budget.charge((o.observations + o.findings as usize) as u64);
                 let duration_secs = stage_started.map(|t| t.elapsed().as_secs()).unwrap_or(0);
                 let details = json!({
                     "observations": o.observations,

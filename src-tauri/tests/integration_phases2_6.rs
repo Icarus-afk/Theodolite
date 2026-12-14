@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use serde_json::json;
+use serde_json::{json, Value};
 use sqlx::SqlitePool;
 use theodolite_lib::assets_svc::{self, UpsertInput};
 use theodolite_lib::db;
@@ -1478,6 +1478,179 @@ async fn inventory_seeding_loads_stored_assets() {
     assert_eq!(total, 1);
     assert_eq!(rows[0].canonical_value, "https://api.example.com/login");
     let _ = scan.id;
+}
+
+/// Budget accounting: charged from real per-stage work (not inventory
+/// size at every boundary), so a correctly-sized budget lets all stages
+/// run; a tiny budget exhausts honestly with skipped stages noted.
+#[tokio::test]
+async fn request_budget_charges_real_work() {
+    let (pool, _dir) = fresh_pool().await;
+    let (profile, _ws, project) = seed(&pool).await;
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("<html>ok</html>"))
+        .mount(&server)
+        .await;
+    let fixture_url = format!("{}/", server.uri());
+    let host = url::Url::parse(&fixture_url)
+        .unwrap()
+        .host_str()
+        .unwrap()
+        .to_string();
+    services::add_scope_rule(
+        &pool,
+        &profile,
+        &project,
+        ScopeKind::IpAddress,
+        &host,
+        RuleEffect::Allow,
+        None,
+    )
+    .await
+    .unwrap();
+    services::add_scope_rule(
+        &pool,
+        &profile,
+        &project,
+        ScopeKind::Url,
+        &fixture_url,
+        RuleEffect::Allow,
+        None,
+    )
+    .await
+    .unwrap();
+    assets_svc::upsert_asset(
+        &pool,
+        &project,
+        None,
+        &UpsertInput {
+            asset_type: "web_application".into(),
+            canonical_value: fixture_url.clone(),
+            display_name: None,
+            status: "active".into(),
+            source: "httpx".into(),
+            metadata: json!({}),
+            relationship: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    scans_svc::ensure_builtin_profiles(&pool).await.unwrap();
+    let (builtin_id, mut config) = scans_svc::resolve_profile(&pool, "quick_web")
+        .await
+        .unwrap();
+    // Generous budget: every quick_web stage must run (not skip).
+    config["request_budget"] = json!(100000);
+    // Force builtin paths only (no external tools needed for dns/http/web/tls on fixture).
+    let rules = services::fetch_rules(&pool, &project).await.unwrap();
+    let snapshot = serde_json::to_value(&rules).unwrap();
+
+    async fn run_budget_scan(
+        pool: SqlitePool,
+        profile: String,
+        project: String,
+        builtin_id: String,
+        config: Value,
+        snapshot: Value,
+        rules: Vec<theodolite_lib::scope::ScopeRule>,
+        stages: Vec<String>,
+    ) -> Vec<theodolite_lib::models::ScanStage> {
+        let scan = scans_svc::create_scan(
+            &pool,
+            &profile,
+            &project,
+            &builtin_id,
+            &config,
+            None,
+            &snapshot,
+            &stages,
+        )
+        .await
+        .unwrap();
+        let req = orchestrator::ScanRequest {
+            scan_id: scan.id.clone(),
+            correlation_id: scan.correlation_id.clone(),
+            project_id: project.clone(),
+            profile_id: profile.clone(),
+            profile_config: config.clone(),
+            scope_revision: None,
+            scope_snapshot: snapshot.clone(),
+            scope_rules: rules.clone(),
+            stages: stages.clone(),
+            extra_secrets: vec![],
+            auth_label: None,
+            is_retest: false,
+            retest_source_prefix: None,
+            progress: None,
+            log_buffer: tokio::sync::Mutex::new(Vec::new()),
+            stream_counts: tokio::sync::Mutex::new(std::collections::HashMap::new()),
+        };
+        let _ = orchestrator::run_scan(pool.clone(), Arc::new(ScanRegistry::new()), req)
+            .await
+            .unwrap();
+        scans_svc::list_scan_stages(&pool, &scan.id).await.unwrap()
+    }
+
+    let stages = vec![
+        "dns_resolve".to_string(),
+        "http_probe".to_string(),
+        "web_checks".to_string(),
+        "tls_inspect".to_string(),
+    ];
+    let rows = run_budget_scan(
+        pool.clone(),
+        profile.clone(),
+        project.clone(),
+        builtin_id.clone(),
+        config.clone(),
+        snapshot.clone(),
+        rules.clone(),
+        stages.clone(),
+    )
+    .await;
+    assert!(
+        rows.iter().all(|s| s.status != "skipped"),
+        "generous budget must not skip stages: {:?}",
+        rows.iter()
+            .map(|s| (s.stage_key.clone(), s.status.clone()))
+            .collect::<Vec<_>>()
+    );
+
+    // Tiny budget (1): first stage runs, later stages skip with reason.
+    let mut tiny = config.clone();
+    tiny["request_budget"] = json!(1);
+    let rows2 = run_budget_scan(
+        pool.clone(),
+        profile.clone(),
+        project.clone(),
+        builtin_id.clone(),
+        tiny,
+        snapshot.clone(),
+        rules.clone(),
+        stages,
+    )
+    .await;
+    let skipped: Vec<&str> = rows2
+        .iter()
+        .filter(|s| s.status == "skipped")
+        .map(|s| s.error_details.as_deref().unwrap_or(""))
+        .collect();
+    assert!(
+        !skipped.is_empty(),
+        "tiny budget must skip later stages: {:?}",
+        rows2
+            .iter()
+            .map(|s| (s.stage_key.clone(), s.status.clone()))
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        skipped.iter().any(|e| e.contains("request budget")),
+        "{skipped:?}"
+    );
 }
 
 /// Scale triage: facet totals are server-side truth, bulk status updates
